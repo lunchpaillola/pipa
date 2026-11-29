@@ -2321,13 +2321,11 @@ test("Socket drain stops ingress before accepting a late modal-close envelope", 
   await Promise.all([routing, closing]);
 });
 
-test("Slack SDK posts a complete data card in the authorized thread, with readable fallback", async (t) => {
-  const errors = [];
-  const logger = { debug() {}, info() {}, warn() {}, error: (...args) => errors.push(args), child() { return this; } };
-  const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa", logger });
+test("Slack posts the complete Markdown answer and an optional native bar chart in the authorized thread", async (t) => {
+  const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
   const posts = [];
   let rejectBlocks = false;
-  adapter._client.chat.postMessage = async (payload) => {
+  adapter.webClient.chat.postMessage = adapter._client.chat.postMessage = async (payload) => {
     if (rejectBlocks && payload.blocks) throw Object.assign(new Error("invalid_blocks"), { code: "slack_webapi_platform_error", data: { error: "invalid_blocks" } });
     posts.push(payload);
     return { ok: true, ts: "9.0" };
@@ -2338,14 +2336,8 @@ test("Slack SDK posts a complete data card in the authorized thread, with readab
   adapter.addReaction = async () => undefined;
   adapter.removeReaction = async () => undefined;
   const chat = new Chat({ adapters: { slack: adapter }, state: createMemoryState(), concurrency: "concurrent", userName: "Pipa", logger: "silent" });
-  const spec = { root: "card", elements: {
-    card: { type: "Card", props: { title: "Build totals" }, children: ["table", "chart"] },
-    table: { type: "Table", props: { headers: ["Day", "Builds"], rows: [["Monday", 42]] }, children: [] },
-    chart: { type: "Chart", props: { title: "By day", chart: { type: "bar", categories: ["Monday"], series: [{ name: "Builds", values: [42] }] } }, children: [] },
-  } };
-  const reply = value => `Monday had 42 builds. Data is preliminary.\nPIPA_SLACK_CARD: ${JSON.stringify(value)}`;
-  const plain = 'Example:\n```json\n{"builds":42}\n```';
-  let output = reply(spec);
+  const reply = 'Monday had **42 builds**. [Details](https://example.com).\n\n### Chart: Builds by day\n\n| Day | Builds |\n| --- | ---: |\n| Monday | 42 |\n| Tuesday | 53 |\n\n```json\n{"builds":42}\n```';
+  let output = reply;
   const app = await startPipa({ chat,
     executor: { runTurn: async () => ({ text: output, sessionId: "ses_test" }), stopAll() {} },
     checkSlackToken: async () => ({ ok: true }),
@@ -2368,41 +2360,32 @@ test("Slack SDK posts a complete data card in the authorized thread, with readab
   assert.equal(posts.length, 1);
   assert.equal(posts[0].channel, "C1");
   assert.equal(posts[0].thread_ts, "3.0");
-  assert.deepEqual(posts[0].blocks.map(block => block.type), ["header", "section", "data_table", "data_visualization"]);
-  assert.match(posts[0].blocks[1].text.text, /Data is preliminary/u);
-  assert.match(posts[0].text, /Data is preliminary/u);
+  assert.deepEqual(posts[0].blocks[0], { type: "markdown", text: reply });
+  assert.equal(posts[0].blocks[1].type, "data_visualization");
+  assert.equal(posts[0].blocks[1].chart.type, "bar");
+  assert.deepEqual(posts[0].blocks[1].chart.series, [{ name: "Builds", data: [{ label: "Monday", value: 42 }, { label: "Tuesday", value: 53 }] }]);
   assert.match(posts[0].text, /Monday.*42/u);
 
   const invalid = [
-    "Monday had 42 builds.\nPIPA_SLACK_CARD: {\n  broken",
-    reply({ ...spec, elements: { ...spec.elements, chart: { type: "Button", props: { id: "x", label: "Go" }, children: [] } } }),
-    reply({ ...spec, elements: { ...spec.elements, chart: spec.elements.table } }),
-    reply({ ...spec, elements: { ...spec.elements, chart: { ...spec.elements.chart, props: { ...spec.elements.chart.props, title: "x".repeat(51) } } } }),
-    reply({ ...spec, elements: { ...spec.elements, card: { ...spec.elements.card, props: { title: "<!channel>" } } } }),
+    reply.replace("### Chart: Builds by day", "### Builds by day"),
+    reply.replace("Tuesday | 53", "Monday | 53"),
+    reply.replace("Tuesday | 53", "Tuesday | about 53"),
+    reply.replace("Tuesday | 53", "Tuesday | 53 | Extra"),
+    `\`\`\`\`md\n${reply}\nPIPA_SLACK_CARD: {}\n\`\`\`\`\nKeep this line.`,
   ];
   for (const [index, text] of invalid.entries()) {
     output = text;
     await send(`${index + 4}.0`);
     await waitFor(() => posts.length === index + 2);
     assert.equal(posts.length, index + 2, "no partial card or second post");
-    assert.equal(posts.at(-1).markdown_text, text.split("\n")[0]);
-    assert.doesNotMatch(posts.at(-1).markdown_text, /PIPA_SLACK_CARD/u);
+    assert.equal(posts.at(-1).markdown_text, text);
   }
-  output = plain;
-  await send("10.0");
-  await waitFor(() => posts.length === 7);
-  assert.match(posts.at(-1).markdown_text, /\{"builds":42\}/u);
-  assert.doesNotMatch(posts.at(-1).markdown_text, /could not render/u);
-
   rejectBlocks = true;
-  output = reply(spec);
+  output = reply;
   await send("11.0");
-  await waitFor(() => posts.length === 8);
+  await waitFor(() => posts.length === 7);
   assert.equal(posts.at(-1).thread_ts, "11.0");
-  assert.match(posts.at(-1).markdown_text, /^Monday had 42 builds\. Data is preliminary\./u);
-  assert.doesNotMatch(posts.at(-1).markdown_text, /could not render/u);
-  assert.match(posts.at(-1).markdown_text, /By day/u);
-  assert.deepEqual(errors.find(([message]) => message === "Slack rejected blocks (invalid_blocks)"), ["Slack rejected blocks (invalid_blocks)"]);
+  assert.equal(posts.at(-1).markdown_text, reply);
 });
 
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {

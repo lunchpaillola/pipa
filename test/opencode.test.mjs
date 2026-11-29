@@ -1462,7 +1462,7 @@ test("Slack turns request concise delivery and return declared binary artifacts"
   assert.match(system, /For deeper work or larger deliverables/u);
   assert.match(system, /Keep naturally short answers inline/u);
   assert.match(system, /use the most suitable artifact format/u);
-  assert.match(system, /Reply in text by default.*PIPA_SLACK_CARD:.*do not call a Slack posting tool/u);
+  assert.match(system, /Use ordinary Markdown.*### Chart:.*Do not include JSON instructions/u);
   assert.equal(path.dirname(artifactDirectory), await realpath(os.tmpdir()));
   assert.equal(path.basename(artifactDirectory), "ses_1");
   assert.match(system, new RegExp(artifactDirectory.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"));
