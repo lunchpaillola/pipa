@@ -2321,6 +2321,89 @@ test("Socket drain stops ingress before accepting a late modal-close envelope", 
   await Promise.all([routing, closing]);
 });
 
+test("Slack SDK posts a complete data card in the authorized thread, with readable fallback", async (t) => {
+  const errors = [];
+  const logger = { debug() {}, info() {}, warn() {}, error: (...args) => errors.push(args), child() { return this; } };
+  const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa", logger });
+  const posts = [];
+  let rejectBlocks = false;
+  adapter._client.chat.postMessage = async (payload) => {
+    if (rejectBlocks && payload.blocks) throw Object.assign(new Error("invalid_blocks"), { code: "slack_webapi_platform_error", data: { error: "invalid_blocks" } });
+    posts.push(payload);
+    return { ok: true, ts: "9.0" };
+  };
+  adapter._client.users.info = async () => ({ ok: true, user: { id: "U1", name: "tester" } });
+  adapter._client.conversations.info = async () => ({ ok: true, channel: { id: "C1", name: "test" } });
+  adapter._client.assistant.threads.setStatus = async () => ({ ok: true });
+  adapter.addReaction = async () => undefined;
+  adapter.removeReaction = async () => undefined;
+  const chat = new Chat({ adapters: { slack: adapter }, state: createMemoryState(), concurrency: "concurrent", userName: "Pipa", logger: "silent" });
+  const spec = { root: "card", elements: {
+    card: { type: "Card", props: { title: "Build totals" }, children: ["table", "chart"] },
+    table: { type: "Table", props: { headers: ["Day", "Builds"], rows: [["Monday", 42]] }, children: [] },
+    chart: { type: "Chart", props: { title: "By day", chart: { type: "bar", categories: ["Monday"], series: [{ name: "Builds", values: [42] }] } }, children: [] },
+  } };
+  const reply = value => `Monday had 42 builds. Data is preliminary.\nPIPA_SLACK_CARD: ${JSON.stringify(value)}`;
+  const plain = 'Example:\n```json\n{"builds":42}\n```';
+  let output = reply(spec);
+  const app = await startPipa({ chat,
+    executor: { runTurn: async () => ({ text: output, sessionId: "ses_test" }), stopAll() {} },
+    checkSlackToken: async () => ({ ok: true }),
+    sessionStore: { keys: () => [], get: () => null, set: async () => undefined },
+    config: { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] },
+  });
+  t.after(() => app.shutdown());
+  const send = async (ts, user = "U1", channel = "C1") => {
+    const event = { type: "app_mention", channel, user, ts, text: "<@UPIPA> Summarize builds by day" };
+    const message = await adapter.parseSlackMessage(event, adapter.threadIdForMessageEvent(event));
+    const pending = [];
+    chat.processMessage(adapter, message.threadId, message, { waitUntil: promise => pending.push(promise) });
+    await Promise.all(pending);
+  };
+  await send("1.0", "U2");
+  await send("2.0", "U1", "C2");
+  assert.equal(posts.length, 0);
+  await send("3.0");
+  await waitFor(() => posts.length === 1);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].channel, "C1");
+  assert.equal(posts[0].thread_ts, "3.0");
+  assert.deepEqual(posts[0].blocks.map(block => block.type), ["header", "section", "data_table", "data_visualization"]);
+  assert.match(posts[0].blocks[1].text.text, /Data is preliminary/u);
+  assert.match(posts[0].text, /Data is preliminary/u);
+  assert.match(posts[0].text, /Monday.*42/u);
+
+  const invalid = [
+    "Monday had 42 builds.\nPIPA_SLACK_CARD: {\n  broken",
+    reply({ ...spec, elements: { ...spec.elements, chart: { type: "Button", props: { id: "x", label: "Go" }, children: [] } } }),
+    reply({ ...spec, elements: { ...spec.elements, chart: spec.elements.table } }),
+    reply({ ...spec, elements: { ...spec.elements, chart: { ...spec.elements.chart, props: { ...spec.elements.chart.props, title: "x".repeat(51) } } } }),
+    reply({ ...spec, elements: { ...spec.elements, card: { ...spec.elements.card, props: { title: "<!channel>" } } } }),
+  ];
+  for (const [index, text] of invalid.entries()) {
+    output = text;
+    await send(`${index + 4}.0`);
+    await waitFor(() => posts.length === index + 2);
+    assert.equal(posts.length, index + 2, "no partial card or second post");
+    assert.match(posts.at(-1).markdown_text, /Monday had 42 builds.*could not render/su);
+    assert.doesNotMatch(posts.at(-1).markdown_text, /PIPA_SLACK_CARD/u);
+  }
+  output = plain;
+  await send("10.0");
+  await waitFor(() => posts.length === 7);
+  assert.match(posts.at(-1).markdown_text, /\{"builds":42\}/u);
+  assert.doesNotMatch(posts.at(-1).markdown_text, /could not render/u);
+
+  rejectBlocks = true;
+  output = reply(spec);
+  await send("11.0");
+  await waitFor(() => posts.length === 8);
+  assert.equal(posts.at(-1).thread_ts, "11.0");
+  assert.match(posts.at(-1).markdown_text, /Monday had 42 builds.*could not render/su);
+  assert.match(posts.at(-1).markdown_text, /By day/u);
+  assert.deepEqual(errors.find(([message]) => message === "Slack rejected blocks (invalid_blocks)"), ["Slack rejected blocks (invalid_blocks)"]);
+});
+
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {
   const adapter = createSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
   const posts = [];

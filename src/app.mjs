@@ -5,6 +5,7 @@ import { createSlackAdapter } from "@chat-adapter/slack";
 import { createMemoryState } from "@chat-adapter/state-memory";
 import { canonicalWorkingDirectory, createManifest, createModelSetting, createSessionStore, loadConfig, pipaPaths, saveConfig, slackCommandNames } from "./state.mjs";
 import { createModelPicker } from "./models.mjs";
+import { readSlackCard } from "./slack-cards.mjs";
 import { formQuestion, textAnswer } from "./slack-forms.mjs";
 import { safeError } from "./errors.mjs";
 import { warnMissingSlackScopes } from "./slack-permissions.mjs";
@@ -370,6 +371,9 @@ export async function startPipa(options = {}) {
 
 export function createPipaSlackAdapter(options, drainTimeoutMs = 3_000) {
   const adapter = createSlackAdapter(options);
+  const logError = adapter.logger.error.bind(adapter.logger);
+  adapter.logger.error = (message, ...details) => message === "Slack rejected blocks (invalid_blocks)"
+    ? logError(message) : logError(message, ...details);
   const slashCommand = adapter.handleSlashCommand.bind(adapter);
   const commands = slackCommandNames(options.userName ?? "Pipa");
   adapter.handleSlashCommand = async (params, context) => {
@@ -1044,6 +1048,17 @@ export function slackDestinationId({ channelId, threadTs }) {
 }
 
 export async function postResult(thread, { text, files = [] }, signal) {
+  if (signal?.aborted) return;
+  const rich = text && readSlackCard(text);
+  if (rich?.card && !files.length) {
+    try {
+      return await thread.post(rich.card);
+    } catch (error) {
+      // Only retry explicit Slack block rejection, never uncertain delivery.
+      if (!["invalid_blocks", "invalid_blocks_format"].includes(error?.data?.error ?? error?.cause?.data?.error)) throw error;
+    }
+  }
+  if (rich) text = files.length ? rich.text ?? rich.fallback : rich.fallback;
   if (signal?.aborted) return;
   if (files.length) {
     try {
