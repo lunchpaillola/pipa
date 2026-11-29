@@ -2385,7 +2385,7 @@ test("Slack SDK posts a complete data card in the authorized thread, with readab
     await send(`${index + 4}.0`);
     await waitFor(() => posts.length === index + 2);
     assert.equal(posts.length, index + 2, "no partial card or second post");
-    assert.match(posts.at(-1).markdown_text, /Monday had 42 builds.*could not render/su);
+    assert.equal(posts.at(-1).markdown_text, text.split("\n")[0]);
     assert.doesNotMatch(posts.at(-1).markdown_text, /PIPA_SLACK_CARD/u);
   }
   output = plain;
@@ -2399,7 +2399,8 @@ test("Slack SDK posts a complete data card in the authorized thread, with readab
   await send("11.0");
   await waitFor(() => posts.length === 8);
   assert.equal(posts.at(-1).thread_ts, "11.0");
-  assert.match(posts.at(-1).markdown_text, /Monday had 42 builds.*could not render/su);
+  assert.match(posts.at(-1).markdown_text, /^Monday had 42 builds\. Data is preliminary\./u);
+  assert.doesNotMatch(posts.at(-1).markdown_text, /could not render/u);
   assert.match(posts.at(-1).markdown_text, /By day/u);
   assert.deepEqual(errors.find(([message]) => message === "Slack rejected blocks (invalid_blocks)"), ["Slack rejected blocks (invalid_blocks)"]);
 });

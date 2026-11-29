@@ -1058,7 +1058,7 @@ export async function postResult(thread, { text, files = [] }, signal) {
       if (!["invalid_blocks", "invalid_blocks_format"].includes(error?.data?.error ?? error?.cause?.data?.error)) throw error;
     }
   }
-  if (rich) text = files.length ? rich.text ?? rich.fallback : rich.fallback;
+  if (rich) text = rich.text;
   if (signal?.aborted) return;
   if (files.length) {
     try {
