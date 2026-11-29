@@ -5,7 +5,7 @@ import { createSlackAdapter } from "@chat-adapter/slack";
 import { createMemoryState } from "@chat-adapter/state-memory";
 import { canonicalWorkingDirectory, createManifest, createModelSetting, createSessionStore, loadConfig, pipaPaths, saveConfig, slackCommandNames } from "./state.mjs";
 import { createModelPicker } from "./models.mjs";
-import { slackChartMessage } from "./slack-charts.mjs";
+import { richSlackReply } from "./slack-cards.mjs";
 import { formQuestion, textAnswer } from "./slack-forms.mjs";
 import { safeError } from "./errors.mjs";
 import { warnMissingSlackScopes } from "./slack-permissions.mjs";
@@ -223,7 +223,14 @@ export async function startPipa(options = {}) {
   const handle = async (thread, message, subscribe) => {
     if (!accepting || !isAuthorized(thread, message, config) || shouldIgnore(thread, message, config)) return;
     if (config.mentionOnly && !subscribe && !message.isMention) return;
-    const messageText = subscribe || message.isMention ? stripMention(message.text) : message.text.trim();
+    let messageText = subscribe || message.isMention ? stripMention(message.text) : message.text.trim();
+    // Chat SDK can turn the leading bot mention into its display name.
+    const botMention = `<@${thread.adapter?.botUserId}>`;
+    const rawText = message.raw?.text?.trimStart();
+    if (rawText?.startsWith(botMention)) {
+      const request = rawText.slice(botMention.length).trim();
+      if (richSlackReply.test(request)) messageText = request;
+    }
     const missingLinks = (message.links ?? []).map((link) => link.url)
       .filter((url) => typeof url === "string" && !messageText.split(/\s+/u).includes(url));
     const prompt = missingLinks.length ? `${messageText}\n\nFull links:\n${[...new Set(missingLinks)].join("\n")}` : messageText;
@@ -1044,15 +1051,11 @@ export function slackDestinationId({ channelId, threadTs }) {
   return `slack:${channelId}:${threadTs ?? ""}`;
 }
 
-export async function postResult(thread, { text, files = [] }, signal) {
+export async function postResult(thread, { text, files = [], slackCard }, signal) {
   if (signal?.aborted) return;
-  const destination = thread.adapter?.name === "slack" && /^slack:([CDG][A-Z0-9]+):(\d+\.\d+)?$/u.exec(thread.id);
-  const chart = destination && !files.length && text && slackChartMessage(text);
-  if (chart) {
+  if (slackCard && !files.length) {
     try {
-      // The SDK's card post cannot combine a standard Markdown block and a chart.
-      const result = await thread.adapter.webClient.chat.postMessage({ ...chart, channel: destination[1], thread_ts: destination[2], unfurl_links: false, unfurl_media: false });
-      return { id: result.ts, threadId: thread.id, raw: result };
+      return await thread.post(slackCard);
     } catch (error) {
       // Only retry explicit Slack block rejection, never uncertain delivery.
       if (!["invalid_blocks", "invalid_blocks_format"].includes(error?.data?.error ?? error?.cause?.data?.error)) throw error;

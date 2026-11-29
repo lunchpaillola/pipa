@@ -1462,7 +1462,7 @@ test("Slack turns request concise delivery and return declared binary artifacts"
   assert.match(system, /For deeper work or larger deliverables/u);
   assert.match(system, /Keep naturally short answers inline/u);
   assert.match(system, /use the most suitable artifact format/u);
-  assert.match(system, /Use ordinary Markdown.*### Chart:.*Do not include JSON instructions/u);
+  assert.doesNotMatch(system, /Vercel json-render/u);
   assert.equal(path.dirname(artifactDirectory), await realpath(os.tmpdir()));
   assert.equal(path.basename(artifactDirectory), "ses_1");
   assert.match(system, new RegExp(artifactDirectory.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"));
@@ -1476,6 +1476,37 @@ test("Slack turns request concise delivery and return declared binary artifacts"
     ["totals.csv", csv], ["brief.pdf", pdf], ["image.png", image],
   ]);
   await assert.rejects(access(artifactDirectory));
+});
+
+test("Slack rich replies return a Vercel card separately from their Markdown", async () => {
+  const markdown = "**On track.** Follow up Friday.";
+  const spec = { root: "card", elements: {
+    card: { type: "Card", props: { title: "Project pulse" }, children: ["fields"] },
+    fields: { type: "Fields", props: {}, children: ["status"] },
+    status: { type: "Field", props: { label: "Status", value: "On track" }, children: [] },
+  } };
+  const rich = "Rich reply: show project status";
+  const output = JSON.stringify({ pipaSlackReply: 1, markdown, card: spec });
+  const result = await artifactTurn({ prompt: rich, response: body => {
+    assert.match(body.system, /Vercel json-render spec/u);
+    return output;
+  } });
+  assert.equal(result.text, markdown);
+  assert.equal(result.slackCard.title, "Project pulse");
+  assert.deepEqual(result.slackCard.children[0].children.map(({ label, value }) => [label, value]), [["Status", "On track"]]);
+
+  spec.elements.status.type = "Button";
+  const invalid = await artifactTurn({ prompt: rich, response: () => `\`\`\`json\n${JSON.stringify({ pipaSlackReply: 1, markdown, card: spec })}\n\`\`\`` });
+  assert.equal(invalid.text, markdown);
+  assert.equal(invalid.slackCard, undefined);
+
+  const literal = `Here is the JSON example:\n\`\`\`json\n${output}\n\`\`\`\nEnd of example.`;
+  const plain = await artifactTurn({ response: () => literal });
+  assert.equal(plain.text, literal);
+  assert.equal(plain.slackCard, undefined);
+  const late = await artifactTurn({ response: () => output });
+  assert.equal(late.text, markdown);
+  assert.equal(late.slackCard, undefined);
 });
 
 test("Slack artifact paths are stable per session and isolated between sessions", async () => {
@@ -1717,9 +1748,9 @@ test("artifact cleanup failure does not replace a completed turn", async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-async function artifactTurn({ baseUrl = "http://localhost:5555", contextEnvironment = { PIPA_MESSAGE_CHANNEL: "slack" }, response, sessionId = "ses_1" }) {
+async function artifactTurn({ baseUrl = "http://localhost:5555", contextEnvironment = { PIPA_MESSAGE_CHANNEL: "slack" }, response, sessionId = "ses_1", prompt = "do the work" }) {
   return createOpenCodeExecutor({ artifactRoot: os.tmpdir(), baseUrl, fetch: artifactFetch(response, sessionId), pollIntervalMs: 1 })
-    .runTurn({ prompt: "do the work", sessionId, workingDirectory: os.tmpdir(), contextEnvironment });
+    .runTurn({ prompt, sessionId, workingDirectory: os.tmpdir(), contextEnvironment });
 }
 
 function artifactFetch(response, sessionId = "ses_1") {

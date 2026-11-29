@@ -110,7 +110,9 @@ Keep `pipa start` running. Invite Pipa to an allowed channel and mention it. Rep
 
 On OpenCode v2, replies steer ongoing work, and background results can return to the thread. V1 interrupts the current turn when a new message arrives. Replies missed during a disconnect or restart are not recovered. After restart, send another message in the thread to resume background forwarding. Failed Slack deliveries are not replayed.
 
-Slack renders Markdown tables in Pipa replies. Pipa can add a native bar chart to a small, clearly labeled table when it makes a comparison easier to read. No command or setting is required; when Pipa cannot add a chart, it sends the original Markdown.
+Start a Slack request with `Rich reply:` after mentioning Pipa (for example, `@Pipa Rich reply: show the support backlog trend`). Pipa can compose a native Slack card with text, sections, key fields, a table, or charts. If the card cannot render, Pipa sends the Markdown answer instead. Other replies still use Markdown.
+
+Try `@Pipa Rich reply: give me a delivery dashboard with weekly hours, where the time went, and where we’re over budget` or `@Pipa Rich reply: compare our launch options and recommend what to do next`. Pipa chooses the layout; neither request needs a template.
 
 Pipa sends only your current request, attachments/full links, and Slack channel/thread identity to OpenCode. It does not automatically fetch or inject earlier Slack messages, even for a new or replacement session. Existing OpenCode sessions retain their own conversation history. When earlier context is needed, the agent can explicitly read the Slack thread using its available Slack tools; old messages are context, not fresh permission to act.
 
