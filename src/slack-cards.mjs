@@ -10,7 +10,7 @@ The spec is {"root":"card","elements":{"card":{"type":"Card","props":{"title":"P
 - Fields: empty props and Field children, each with {label,value}.
 - Table: {headers,rows}, with one cell per header and at most 20 data rows and eight columns.
 - Chart: {title,chart}. The chart is {type:"line",categories:["Mon","Tue"],series:[{name:"Backlog",values:[28,23]}]}, or the same shape with bar or area; pie uses {type:"pie",segments:[{label:"Client work",value:22}]}. Use at most 20 points.
-Use at most one table and two charts. Give the card enough context to stand on its own. Write both versions for the reader; do not mention JSON, rendering, or fallback. Use actual data and literal values only. Do not use state, expressions, images, links, mentions, buttons or actions in the card. Put source links in the Markdown answer instead. Do not call a Slack posting tool for this reply.`;
+Use at most one table and two charts. Give the card enough context to stand on its own. Write both versions for the reader; do not mention JSON, rendering, or fallback. Use actual data and literal values only. Do not use state, expressions, images, links, mentions, buttons or actions in the card. If the answer includes source links, put them in Markdown and leave card null. Do not call a Slack posting tool for this reply.`;
 
 export function readSlackCard(text, richReply) {
   if (!richReply && !text.includes('"pipaSlackReply"')) return { text };
@@ -18,13 +18,14 @@ export function readSlackCard(text, richReply) {
   let reply;
   try { reply = JSON.parse(json); }
   catch {
-    return { text: /^\s*\{\s*"pipaSlackReply"\s*:/u.test(json) ? "I couldn’t put an answer together. Please try again." : text };
+    const marked = /^\s*\{/u.test(json) && /[{,]\s*"pipaSlackReply"\s*:\s*1\b/u.test(json);
+    return { text: marked ? "I couldn’t put an answer together. Please try again." : text };
   }
   if (reply?.pipaSlackReply !== 1) return { text };
   if (typeof reply?.markdown !== "string" || !reply.markdown.trim()) return { text: "I couldn’t put an answer together. Please try again." };
   const fallback = { text: reply.markdown };
-  // A queued V2 reply may arrive under a newer turn's delivery callback.
-  if (!richReply) return fallback;
+  // A queued V2 reply may arrive under a newer callback, and cards cannot carry source links.
+  if (!richReply || /\bhttps?:\/\//iu.test(fallback.text)) return fallback;
   const spec = reply.card;
   if (typeof spec?.root !== "string" || !spec.elements || typeof spec.elements !== "object" || Array.isArray(spec.elements)
       || !Object.hasOwn(spec.elements, spec.root) || Buffer.byteLength(text) > 24_000) return fallback;

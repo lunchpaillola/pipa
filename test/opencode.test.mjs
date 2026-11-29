@@ -1507,6 +1507,18 @@ test("Slack rich replies return a Vercel card separately from their Markdown", a
   const late = await artifactTurn({ response: () => output });
   assert.equal(late.text, markdown);
   assert.equal(late.slackCard, undefined);
+
+  const citedAnswer = `${markdown} [Source](https://example.com/status)`;
+  const cited = await artifactTurn({ prompt: rich, response: () => JSON.stringify({ ...JSON.parse(output), markdown: citedAnswer }) });
+  assert.equal(cited.text, citedAnswer);
+  assert.equal(cited.slackCard, undefined);
+
+  const malformed = '{"markdown":"On track.","pipaSlackReply":1,"card":';
+  const broken = await artifactTurn({ prompt: rich, response: () => malformed });
+  assert.equal(broken.text, "I couldn’t put an answer together. Please try again.");
+  assert.equal(broken.slackCard, undefined);
+  const example = '```json\n{"markdown":"On track.","card":\n```';
+  assert.equal((await artifactTurn({ prompt: rich, response: () => example })).text, example);
 });
 
 test("Slack artifact paths are stable per session and isolated between sessions", async () => {
