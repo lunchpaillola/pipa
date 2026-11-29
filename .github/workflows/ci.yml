@@ -17,4 +17,4 @@ jobs:
         run: >-
           node --test --test-concurrency=1
           test/state.test.mjs test/slack-actions.test.mjs
-          test/routines.test.mjs test/opencode-v2.test.mjs
+          test/routines.test.mjs test/opencode-v2.test.mjs test/app.test.mjs

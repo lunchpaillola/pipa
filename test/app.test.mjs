@@ -7,7 +7,7 @@ import test from "node:test";
 import { createSlackAdapter } from "@chat-adapter/slack";
 import { SocketModeClient } from "@slack/socket-mode";
 import { createMemoryState } from "@chat-adapter/state-memory";
-import { Chat } from "chat";
+import { Card, CardText, Chat } from "chat";
 import { checkSlackAppToken, checkSlackToken, createConversationRunner, createPendingInteractions, createPipaSlackAdapter, initializePipa, postResult, slackDestinationId, startPipa as startPipaRuntime } from "../src/app.mjs";
 import { PipaRestartingError, PipaStoppedError, startSocketOpenCodeServer } from "../src/opencode.mjs";
 import { createRuntimeFixture } from "./helpers/runtime-fixture.mjs";
@@ -2319,6 +2319,64 @@ test("Socket drain stops ingress before accepting a late modal-close envelope", 
   assert.equal(acknowledgments, 0, "closing connections must not accept new envelopes");
   release.resolve();
   await Promise.all([routing, closing]);
+});
+
+test("Slack posts the native card and Markdown fallback in the authorized thread", async (t) => {
+  const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
+  const posts = [];
+  let rejectBlocks = false;
+  adapter._client.chat.postMessage = async (payload) => {
+    if (rejectBlocks && payload.blocks) throw Object.assign(new Error("invalid_blocks"), { code: "slack_webapi_platform_error", data: { error: "invalid_blocks" } });
+    posts.push(payload);
+    return { ok: true, ts: "9.0" };
+  };
+  adapter._client.users.info = async () => ({ ok: true, user: { id: "U1", name: "tester" } });
+  adapter._client.conversations.info = async () => ({ ok: true, channel: { id: "C1", name: "test" } });
+  adapter._client.assistant.threads.setStatus = async () => ({ ok: true });
+  adapter.addReaction = async () => undefined;
+  adapter.removeReaction = async () => undefined;
+  const chat = new Chat({ adapters: { slack: adapter }, state: createMemoryState(), concurrency: "concurrent", userName: "Pipa", logger: "silent" });
+  const text = "**On track.** The next milestone is Friday.";
+  const card = Card({ title: "Project pulse", children: [CardText("On track.")] });
+  const output = { text, slackCard: card };
+  const prompts = [];
+  const app = await startPipa({ chat,
+    executor: { runTurn: async ({ prompt }) => { prompts.push(prompt); return { ...output, sessionId: "ses_test" }; }, stopAll() {} },
+    checkSlackToken: async () => ({ ok: true }),
+    sessionStore: { keys: () => [], get: () => null, set: async () => undefined },
+    config: { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] },
+  });
+  t.after(() => app.shutdown());
+  const send = async (ts, user = "U1", channel = "C1") => {
+    const event = { type: "app_mention", channel, user, ts, text: "<@UPIPA> Rich reply: summarize project status" };
+    const message = await adapter.parseSlackMessage(event, adapter.threadIdForMessageEvent(event));
+    const pending = [];
+    chat.processMessage(adapter, message.threadId, message, { waitUntil: promise => pending.push(promise) });
+    await Promise.all(pending);
+  };
+  await send("1.0", "U2");
+  await send("2.0", "U1", "C2");
+  assert.equal(posts.length, 0);
+  await send("3.0");
+  await waitFor(() => posts.length === 1);
+  assert.deepEqual(prompts, ["Rich reply: summarize project status"]);
+  assert.equal(posts[0].channel, "C1");
+  assert.equal(posts[0].thread_ts, "3.0");
+  assert.deepEqual(posts[0].blocks.map(block => block.type), ["header", "section"]);
+  assert.match(posts[0].text, /On track/u);
+
+  rejectBlocks = true;
+  await send("4.0");
+  await waitFor(() => posts.length === 2);
+  assert.equal(posts[1].thread_ts, "4.0");
+  assert.equal(posts[1].markdown_text, text);
+
+  const thread = chat.thread("slack:C1:5.0");
+  const timeout = new Error("Slack post timed out");
+  let attempts = 0;
+  adapter._client.chat.postMessage = async () => { attempts++; throw timeout; };
+  await assert.rejects(postResult(thread, output), error => error === timeout);
+  assert.equal(attempts, 1);
 });
 
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {

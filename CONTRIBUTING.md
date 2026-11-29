@@ -14,8 +14,8 @@ npm run test:pack
 
 Keep changes small, include a regression test for behavior changes, and never commit Slack tokens or files from `~/.pipa`.
 
-Pull requests run one Linux CI job covering state, Slack actions, routines, and
-the OpenCode v2 adapter. There is no repeat run on `main` or before npm publish.
+Pull requests run one Linux CI job covering state, Slack actions and replies,
+routines, and the OpenCode v2 adapter. There is no repeat run on `main` or before npm publish.
 `npm test` and `npm run test:pack` remain available for local verification. Add
 focused regression tests for behavior changes.
 
