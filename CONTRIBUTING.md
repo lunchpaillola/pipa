@@ -17,7 +17,8 @@ Issues and focused pull requests are welcome. Open an issue before starting a la
 4. Commit your changes with a `type(scope): summary` message, then push the branch to your fork:
 
    ```sh
-   git add path/to/changed-file
+   git add path/to/changed-file path/to/regression-test-if-any
+   git status # confirm every file you changed is staged
    git commit -m "docs(contributing): describe my change"
    git push -u origin docs/my-change
    ```
