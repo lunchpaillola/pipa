@@ -13,7 +13,7 @@ Issues and focused pull requests are welcome. Open an issue before starting a la
    git switch -c docs/my-change
    ```
 
-3. Install dependencies and run the checks in [Development](#development). Make your change and add a regression test if behavior changes. Do not commit tokens or local Pipa state.
+3. Install dependencies, make your change, and add a regression test if behavior changes. Do not commit tokens or local Pipa state. Then run the applicable checks in [Development](#development) so the checks you list in the pull request validate your change.
 4. Commit your changes with a `type(scope): summary` message, then push the branch to your fork:
 
    ```sh
