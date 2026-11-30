@@ -2,6 +2,28 @@
 
 Issues and focused pull requests are welcome. Open an issue before starting a large change so the approach can be agreed on first.
 
+## Your first contribution
+
+1. Pick an [open issue](https://github.com/lunchpaillola/pipa/issues) or describe your idea in a new issue. Small documentation fixes are welcome too.
+2. [Fork the repository](https://github.com/lunchpaillola/pipa/fork), clone your fork, and create a branch:
+
+   ```sh
+   git clone https://github.com/YOUR-USERNAME/pipa.git
+   cd pipa
+   git switch -c docs/my-change
+   ```
+
+3. Install dependencies and run the checks in [Development](#development). Make your change and add a regression test if behavior changes. Do not commit tokens or local Pipa state.
+4. Commit your changes with a `type(scope): summary` message, then push the branch to your fork:
+
+   ```sh
+   git add path/to/changed-file
+   git commit -m "docs(contributing): describe my change"
+   git push -u origin docs/my-change
+   ```
+
+5. Open a pull request from your fork's branch to `lunchpaillola/pipa`'s `main`. Describe the change, link any related issue, and list the checks you ran. Respond to review feedback on the same branch; new commits update the pull request.
+
 ## Development
 
 Pipa requires Node.js 22 or newer.
