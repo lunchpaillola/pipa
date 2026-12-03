@@ -484,7 +484,12 @@ test("output gate classifies routine output by mention-first markers and the Sun
   assert.equal(classify("recap first\n<@U1> [ab01:weekly:2026-12-06]", SUNDAY).action, "invalid");
   assert.deepEqual(classify("", SUNDAY), { action: "silent", markers: [], weeklyDate: "2026-12-06", weeklyRequired: true, weeklySatisfied: false });
   assert.deepEqual(classify("<@U1> [ab01:change:late-note]", SUNDAY, ["2026-12-06"]), { action: "post", markers: ["[ab01:change:late-note]"], weeklyDate: "2026-12-06", weeklyRequired: false, weeklySatisfied: true });
-  assert.deepEqual(classify("<@U1> [ab01:weekly:2026-11-29] stale date", SUNDAY), { action: "post", markers: ["[ab01:weekly:2026-11-29]"], weeklyDate: "2026-12-06", weeklyRequired: true, weeklySatisfied: false });
+  const stale = classify("<@U1> [ab01:weekly:2026-11-29] stale date", SUNDAY);
+  assert.equal(stale.action, "invalid", "stale weekly output is rejected before posting");
+  assert.equal(stale.invalidOutput, "<@U1> [ab01:weekly:2026-11-29] stale date");
+  assert.equal(classify("<@U1> [ab01:weekly:2026-12-13] future date", SUNDAY).action, "invalid", "future weekly output is rejected before posting");
+  assert.equal(classify("<@U1> [ab01:change:note] [ab01:weekly:2026-12-13]", SUNDAY).action, "invalid", "a foreign weekly date invalidates otherwise valid output");
+  assert.equal(classify("<@U1> [ab01:change:note] [ab01:weekly:2026-13-45]").action, "invalid", "a malformed weekly date invalidates otherwise valid output");
   assert.equal(classify("", SUNDAY, ["2026-12-06"]).weeklyRequired, false);
 
   // Marker parsing must accept exactly what receipt validation accepts: at most 8 markers of at most 64 chars.

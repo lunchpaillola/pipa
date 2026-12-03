@@ -190,6 +190,10 @@ export async function startPipa(options = {}) {
         await authorize();
         if (signal.aborted) throw signal.reason;
         const message = await postResult(thread, result, signal);
+        // Delivery is confirmed: record it before session binding or subscription can fail and lose the markers.
+        if (gate && message) {
+          await recordDeliveredWeeklyDates(snapshot.id, gate.markers, snapshot.occurrenceAt, snapshot.timezone, paths).catch(() => undefined);
+        }
         if (signal.aborted) throw signal.reason;
         const threadTs = snapshot.destination.threadTs ?? message?.id;
         if (threadTs && result.sessionId) {
@@ -202,9 +206,7 @@ export async function startPipa(options = {}) {
         if (error instanceof RoutineDeniedError) return { status: "denied", errorCode: "destination_denied", errorSummary: "Routine destination is no longer allowed." };
         return { status: "failed", errorCode: "delivery_failed", errorSummary: "Routine result delivery failed." };
       }
-      // Record delivery at delivery time so a later receipt failure cannot make a delivered weekly appear missing.
       if (gate) {
-        await recordDeliveredWeeklyDates(snapshot.id, gate.markers, snapshot.occurrenceAt, snapshot.timezone, paths).catch(() => undefined);
         if (gate.weeklyRequired && !gate.weeklySatisfied) {
           return { status: "failed", errorCode: "weekly_not_delivered", errorSummary: `Routine output was delivered, but it did not include the required weekly marker for ${gate.weeklyDate}.`, deliveredMarkers: gate.markers };
         }

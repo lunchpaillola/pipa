@@ -3697,7 +3697,7 @@ async function waitFor(predicate) {
   throw new Error("Timed out waiting for test condition.");
 }
 
-async function startGatedRoutineApp({ routine, outputs, paths, config, mergeOutcome }) {
+async function startGatedRoutineApp({ routine, outputs, paths, config, mergeOutcome, failSessionStore, failSubscribe }) {
   let intervalTick;
   let scheduler;
   let schedulerError;
@@ -3711,7 +3711,7 @@ async function startGatedRoutineApp({ routine, outputs, paths, config, mergeOutc
         id,
         channel: { isDM: false, channelVisibility: "private" },
         adapter: { addReaction: async () => undefined, removeReaction: async () => undefined },
-        subscribe: async () => undefined,
+        subscribe: async () => { if (failSubscribe) throw new Error("subscribe failed"); },
         post: async (payload) => { posts.push({ id, payload }); return { id: "456.789" }; },
       };
     },
@@ -3741,7 +3741,7 @@ async function startGatedRoutineApp({ routine, outputs, paths, config, mergeOutc
       stopAll() {},
     },
     checkSlackToken: async () => ({ ok: true }),
-    sessionStore: { keys: () => [], get: () => null, async set() {} },
+    sessionStore: { keys: () => [], get: () => null, async set() { if (failSessionStore) throw new Error("session store failed"); } },
   });
   return {
     app, posts, calls, chat,
@@ -3918,5 +3918,54 @@ test("a delivered weekly is recorded at delivery time even when receipt bookkeep
   assert.deepEqual(current.deliveredWeeklyDates, ["2026-12-02"], "delivery-time recording survives the failed receipt merge");
   assert.equal(current.lastRun, null, "the failed merge owns no receipt");
   assert.ok(harness.schedulerError(), "the bookkeeping failure is surfaced, not silent");
+  await harness.app.shutdown();
+});
+
+async function startDeliveredWeeklyHarness(failure) {
+  const home = await mkdtemp(path.join(os.tmpdir(), `pipa-routine-gate-${failure}-`));
+  const paths = pipaPaths(home);
+  routineNow = "2026-12-02T09:00:00.000Z";
+  const config = {
+    botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home,
+    allowedSlackChannelIds: ["C123"], allowedSlackUserIds: ["U1"],
+  };
+  await writePrivateJson(paths.config, config);
+  const routine = normalizeRoutine({
+    id: `gated-${failure}`,
+    prompt: "check",
+    schedule: { type: "recurring", frequency: "daily", interval: 1, times: ["10:00"], weekdays: [], until: null },
+    timezone: "Europe/London",
+    destination: { channelId: "C123", threadTs: "1.2" },
+    outputGate: { mention: "<@U1>", markerPrefix: "ab01", weeklyDay: "sunday" },
+  }, routineNow);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const harness = await startGatedRoutineApp({
+    paths, config, routine,
+    outputs: [{ text: "<@U1> [ab01:weekly:2026-12-02] Weekly: continue." }],
+    ...(failure === "session-store" ? { failSessionStore: true } : {}),
+    ...(failure === "subscribe" ? { failSubscribe: true } : {}),
+  });
+  routineNow = "2026-12-02T10:00:00.000Z";
+  await harness.step();
+  return harness;
+}
+
+test("a delivered weekly is recorded when session storage fails after posting", async () => {
+  const harness = await startDeliveredWeeklyHarness("session-store");
+  assert.deepEqual(harness.posts.map((post) => post.payload.markdown), ["<@U1> [ab01:weekly:2026-12-02] Weekly: continue."], "the weekly was delivered");
+  const current = await harness.current();
+  assert.deepEqual(current.deliveredWeeklyDates, ["2026-12-02"], "delivery is recorded before session storage runs");
+  assert.equal(current.lastRun.status, "failed");
+  assert.equal(current.lastRun.errorCode, "delivery_failed", "the session failure is surfaced, not silent");
+  await harness.app.shutdown();
+});
+
+test("a delivered weekly is recorded when subscription fails after posting", async () => {
+  const harness = await startDeliveredWeeklyHarness("subscribe");
+  assert.deepEqual(harness.posts.map((post) => post.payload.markdown), ["<@U1> [ab01:weekly:2026-12-02] Weekly: continue."], "the weekly was delivered");
+  const current = await harness.current();
+  assert.deepEqual(current.deliveredWeeklyDates, ["2026-12-02"], "delivery is recorded before subscription runs");
+  assert.equal(current.lastRun.status, "failed");
+  assert.equal(current.lastRun.errorCode, "delivery_failed", "the subscription failure is surfaced, not silent");
   await harness.app.shutdown();
 });

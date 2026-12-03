@@ -24,7 +24,11 @@ export function evaluateRoutineOutputGate(outputGate, text, { occurrenceAt, time
   const found = [];
   for (const match of trimmed.matchAll(new RegExp(`\\[${gate.markerPrefix}:weekly:(\\d{4}-\\d{2}-\\d{2})\\]`, "gu"))) {
     const parsed = DateTime.fromISO(match[1], { zone: "utc" });
-    if (parsed.isValid && parsed.toISODate() === match[1]) found.push(match[0]);
+    // A weekly marker is valid only on its own occurrence date; malformed, stale or future dates reject the whole output.
+    if (!parsed.isValid || parsed.toISODate() !== match[1] || match[1] !== weeklyDate) {
+      return { action: "invalid", markers: [], weeklyDate, weeklyRequired, weeklySatisfied: !weeklyRequired, invalidOutput: trimmed.slice(0, 500) };
+    }
+    found.push(match[0]);
   }
   for (const match of trimmed.matchAll(new RegExp(`\\[${gate.markerPrefix}:change:([a-z0-9-]+)\\]`, "gu"))) found.push(match[0]);
   // Receipt validation caps markers at 8 x 64 chars; parse with the same caps so a post can never outgrow its receipt.
