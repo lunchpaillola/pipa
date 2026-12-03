@@ -10,7 +10,7 @@ import { formQuestion, textAnswer } from "./slack-forms.mjs";
 import { safeError } from "./errors.mjs";
 import { warnMissingSlackScopes } from "./slack-permissions.mjs";
 import { checkOpenCodeConnection, createOpenCodeExecutor, MAX_ATTACHMENT_BYTES, parseOpenCodeVersion, PipaRestartingError, PipaStoppedError, runOpenCodeVersion, startSocketOpenCodeServer } from "./opencode.mjs";
-import { assertRoutineDestinationAllowed, createRoutineScheduler, loadRoutineState } from "./routines.mjs";
+import { assertRoutineDestinationAllowed, createRoutineScheduler, evaluateRoutineOutputGate, loadRoutineState } from "./routines.mjs";
 
 class RoutineDeniedError extends Error {}
 
@@ -162,6 +162,23 @@ export async function startPipa(options = {}) {
         if (signal.aborted) throw error;
         return { status: "failed", errorCode: "executor_failed", errorSummary: "Routine execution failed." };
       }
+      const gate = snapshot.outputGate
+        ? evaluateRoutineOutputGate(snapshot.outputGate, result.text, {
+          occurrenceAt: snapshot.occurrenceAt,
+          timezone: snapshot.timezone,
+          deliveredWeeklyDates: snapshot.deliveredWeeklyDates ?? [],
+        })
+        : null;
+      if (gate?.action === "invalid") {
+        return {
+          status: "failed",
+          errorCode: "invalid_output",
+          errorSummary: gate.weeklyRequired
+            ? `Routine output did not open with the required mention and marker; it was not delivered, and the required weekly marker for ${gate.weeklyDate} was not delivered.`
+            : "Routine output did not open with the required mention and marker; it was not delivered.",
+          invalidOutput: gate.invalidOutput,
+        };
+      }
       try {
         await authorize();
         if (signal.aborted) throw signal.reason;
@@ -176,6 +193,15 @@ export async function startPipa(options = {}) {
         if (signal.aborted || error instanceof PipaStoppedError) throw error;
         if (error instanceof RoutineDeniedError) return { status: "denied", errorCode: "destination_denied", errorSummary: "Routine destination is no longer allowed." };
         return { status: "failed", errorCode: "delivery_failed", errorSummary: "Routine result delivery failed." };
+      }
+      if (gate?.action === "post") {
+        if (gate.weeklyRequired && !gate.weeklySatisfied) {
+          return { status: "failed", errorCode: "weekly_not_delivered", errorSummary: `Routine output was delivered, but it did not include the required weekly marker for ${gate.weeklyDate}.`, deliveredMarkers: gate.markers };
+        }
+        return { status: "succeeded", deliveredMarkers: gate.markers };
+      }
+      if (gate?.weeklyRequired) {
+        return { status: "failed", errorCode: "weekly_not_delivered", errorSummary: `Routine produced no output; the required weekly marker for ${gate.weeklyDate} was not delivered.` };
       }
       return { status: "succeeded" };
     },

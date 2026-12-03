@@ -9,6 +9,30 @@ import { normalizeModel, pipaPaths, writePrivateJson } from "./state.mjs";
 const FREQUENCIES = new Set(["minutes", "hours", "daily", "weekly"]);
 const STATUSES = new Set(["active", "inactive", "completed"]);
 const RUN_STATUSES = new Set(["succeeded", "failed", "aborted", "denied"]);
+const MAX_DELIVERED_WEEKLY_DATES = 16;
+
+// Opt-in delivery gate: validates only the format of a routine's final response.
+// Truth of claimed changes and thread-level dedupe stay with the routine prompt.
+export function evaluateRoutineOutputGate(outputGate, text, { occurrenceAt, timezone, deliveredWeeklyDates = [] }) {
+  const gate = normalizeOutputGate(outputGate);
+  const local = parseTimestamp(occurrenceAt, "occurrenceAt").setZone(timezone);
+  const weeklyDate = local.toISODate();
+  const weeklyRequired = local.weekday === 7 && !deliveredWeeklyDates.includes(weeklyDate);
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) return { action: "silent", markers: [], weeklyDate, weeklyRequired, weeklySatisfied: !weeklyRequired };
+  const mentionFirst = new RegExp(`^${escapeRegExp(gate.mention)}(?=$|\\s|\\[)`, "u").test(trimmed);
+  const markers = new Set();
+  for (const match of trimmed.matchAll(new RegExp(`\\[${gate.markerPrefix}:weekly:(\\d{4}-\\d{2}-\\d{2})\\]`, "gu"))) {
+    const parsed = DateTime.fromISO(match[1], { zone: "utc" });
+    if (parsed.isValid && parsed.toISODate() === match[1]) markers.add(match[0]);
+  }
+  for (const match of trimmed.matchAll(new RegExp(`\\[${gate.markerPrefix}:change:([a-z0-9-]+)\\]`, "gu"))) markers.add(match[0]);
+  if (!mentionFirst || markers.size === 0) {
+    return { action: "invalid", markers: [], weeklyDate, weeklyRequired, weeklySatisfied: !weeklyRequired, invalidOutput: trimmed.slice(0, 500) };
+  }
+  const weeklySatisfied = !weeklyRequired || markers.has(`[${gate.markerPrefix}:weekly:${weeklyDate}]`);
+  return { action: "post", markers: [...markers], weeklyDate, weeklyRequired, weeklySatisfied };
+}
 
 export function calculateNextRunAt(schedule, timezone, strictAfter, anchor = strictAfter) {
   validateTimezone(timezone);
@@ -75,6 +99,8 @@ export function normalizeRoutine(input, now = DateTime.utc().toISO()) {
     id,
     prompt: input.prompt,
     ...(input.model === undefined ? {} : { model: normalizeModel(input.model) }),
+    ...(input.outputGate == null ? {} : { outputGate: normalizeOutputGate(input.outputGate) }),
+    ...(input.deliveredWeeklyDates == null || input.deliveredWeeklyDates.length === 0 ? {} : { deliveredWeeklyDates: normalizeDeliveredWeeklyDates(input.deliveredWeeklyDates) }),
     schedule,
     timezone: input.timezone,
     destination,
@@ -218,7 +244,7 @@ export async function editRoutine(id, changes, options = {}) {
     const index = state.routines.findIndex((item) => item.id === id);
     if (index === -1) throw new Error(`Routine not found: ${id}`);
     const current = state.routines[index];
-    const mutable = new Set(["prompt", "schedule", "timezone", "destination", "status"]);
+    const mutable = new Set(["prompt", "schedule", "timezone", "destination", "status", "outputGate"]);
     if (Object.keys(changes).some((key) => !mutable.has(key))) invalid("edit contains immutable fields");
     const candidate = {
       ...current,
@@ -227,6 +253,7 @@ export async function editRoutine(id, changes, options = {}) {
       timezone: changes.timezone ?? current.timezone,
       status: changes.status ?? current.status,
       destination: changes.destination ? { ...current.destination, ...changes.destination } : current.destination,
+      ...(changes.outputGate === undefined ? {} : { outputGate: changes.outputGate }),
       updatedAt: now,
     };
     const lifecycleUnchanged = changes.schedule === undefined && changes.timezone === undefined && changes.status === undefined;
@@ -309,6 +336,12 @@ export async function mergeRoutineRunOutcome(snapshot, outcome, completedAt = Da
       routine.status = "inactive";
       routine.nextRunAt = null;
     }
+    const deliveredWeekly = (outcome.deliveredMarkers ?? [])
+      .map((marker) => marker.match(/^\[[^\]:]+:weekly:(\d{4}-\d{2}-\d{2})\]$/u)?.[1])
+      .filter((date) => date !== undefined);
+    if (deliveredWeekly.length) {
+      routine.deliveredWeeklyDates = [...new Set([...(routine.deliveredWeeklyDates ?? []), ...deliveredWeekly])].sort().slice(-MAX_DELIVERED_WEEKLY_DATES);
+    }
     routine.lastRun = {
       trigger: snapshot.trigger,
       occurrenceAt: canonicalTimestamp(snapshot.occurrenceAt, "occurrenceAt"),
@@ -316,6 +349,8 @@ export async function mergeRoutineRunOutcome(snapshot, outcome, completedAt = Da
       status: outcome.status,
       errorCode: outcome.errorCode ?? null,
       errorSummary: outcome.errorSummary ?? null,
+      ...(outcome.invalidOutput == null ? {} : { invalidOutput: outcome.invalidOutput }),
+      ...(outcome.deliveredMarkers == null || outcome.deliveredMarkers.length === 0 ? {} : { deliveredMarkers: outcome.deliveredMarkers }),
     };
     routine.updatedAt = completed;
     merged = structuredClone(routine);
@@ -465,7 +500,11 @@ function validateRoutineState(state) {
 
 function validateCanonicalRoutine(routine) {
   if (!routine || typeof routine !== "object" || Array.isArray(routine)) invalidState("routine must be an object");
-  requireKeys(routine, ["id", "prompt", "schedule", "timezone", "destination", "status", "nextRunAt", "runRequestedAt", "createdAt", "updatedAt", "lastRun", ...(Object.hasOwn(routine, "model") ? ["model"] : [])], "routine");
+  requireKeys(routine, ["id", "prompt", "schedule", "timezone", "destination", "status", "nextRunAt", "runRequestedAt", "createdAt", "updatedAt", "lastRun",
+    ...(Object.hasOwn(routine, "model") ? ["model"] : []),
+    ...(Object.hasOwn(routine, "outputGate") ? ["outputGate"] : []),
+    ...(Object.hasOwn(routine, "deliveredWeeklyDates") ? ["deliveredWeeklyDates"] : []),
+  ], "routine");
   normalizeModel(routine.model);
   requiredString(routine.id, "id", invalidState);
   if (typeof routine.prompt !== "string" || !routine.prompt.trim()) invalidState("prompt is empty");
@@ -485,6 +524,8 @@ function validateCanonicalRoutine(routine) {
     if (calculateNextRunAt(routine.schedule, routine.timezone, boundary, createdAt) !== next) invalidState("nextRunAt is not a schedule occurrence");
   } else if (routine.nextRunAt !== null) invalidState("inactive and completed routines cannot have nextRunAt");
   if (routine.lastRun !== null) normalizeLastRun(routine.lastRun, invalidState);
+  if (Object.hasOwn(routine, "outputGate")) normalizeOutputGate(routine.outputGate, invalidState);
+  if (Object.hasOwn(routine, "deliveredWeeklyDates")) normalizeDeliveredWeeklyDates(routine.deliveredWeeklyDates, invalidState);
 }
 
 function assertCanonicalSchedule(schedule, timezone, clock) {
@@ -495,12 +536,22 @@ function assertCanonicalSchedule(schedule, timezone, clock) {
 
 function normalizeLastRun(lastRun, fail = invalid) {
   if (!lastRun || typeof lastRun !== "object" || Array.isArray(lastRun)) fail("lastRun must be an object");
-  requireKeys(lastRun, ["trigger", "occurrenceAt", "completedAt", "status", "errorCode", "errorSummary"], "lastRun", fail);
+  requireKeys(lastRun, ["trigger", "occurrenceAt", "completedAt", "status", "errorCode", "errorSummary",
+    ...(Object.hasOwn(lastRun, "invalidOutput") ? ["invalidOutput"] : []),
+    ...(Object.hasOwn(lastRun, "deliveredMarkers") ? ["deliveredMarkers"] : []),
+  ], "lastRun", fail);
   if (lastRun.trigger !== "scheduled" && lastRun.trigger !== "run-now") fail("lastRun trigger is unsupported");
   if (!RUN_STATUSES.has(lastRun.status)) fail("lastRun status is unsupported");
   const errorCode = lastRun.errorCode == null ? null : requiredString(lastRun.errorCode, "lastRun errorCode", fail);
   const errorSummary = lastRun.errorSummary == null ? null : requiredString(lastRun.errorSummary, "lastRun errorSummary", fail);
   if (errorCode?.length > 64 || errorSummary?.length > 500) fail("lastRun error is too long");
+  if (Object.hasOwn(lastRun, "invalidOutput") && (typeof lastRun.invalidOutput !== "string" || !lastRun.invalidOutput.length || lastRun.invalidOutput.length > 500)) {
+    fail("lastRun invalidOutput is invalid");
+  }
+  if (Object.hasOwn(lastRun, "deliveredMarkers") && (!Array.isArray(lastRun.deliveredMarkers) || lastRun.deliveredMarkers.length === 0 || lastRun.deliveredMarkers.length > 8
+    || lastRun.deliveredMarkers.some((marker) => typeof marker !== "string" || !marker.length || marker.length > 64))) {
+    fail("lastRun deliveredMarkers is invalid");
+  }
   return {
     trigger: lastRun.trigger,
     occurrenceAt: canonicalTimestamp(lastRun.occurrenceAt, "lastRun occurrenceAt", fail),
@@ -508,7 +559,31 @@ function normalizeLastRun(lastRun, fail = invalid) {
     status: lastRun.status,
     errorCode,
     errorSummary,
+    ...(Object.hasOwn(lastRun, "invalidOutput") ? { invalidOutput: lastRun.invalidOutput } : {}),
+    ...(Object.hasOwn(lastRun, "deliveredMarkers") ? { deliveredMarkers: [...lastRun.deliveredMarkers] } : {}),
   };
+}
+
+function normalizeOutputGate(outputGate, fail = invalid) {
+  if (!outputGate || typeof outputGate !== "object" || Array.isArray(outputGate)) fail("outputGate must be an object");
+  requireKeys(outputGate, ["mention", "markerPrefix", "weeklyDay"], "outputGate", fail);
+  const mention = requiredString(outputGate.mention, "outputGate mention", fail);
+  if (!/^<@U[A-Z0-9]+>$/u.test(mention)) fail("outputGate mention must be a Slack user mention");
+  const markerPrefix = requiredString(outputGate.markerPrefix, "outputGate markerPrefix", fail);
+  if (!/^[a-z0-9][a-z0-9-]*$/u.test(markerPrefix)) fail("outputGate markerPrefix is invalid");
+  if (outputGate.weeklyDay !== "sunday") fail("outputGate weeklyDay is unsupported");
+  return { mention, markerPrefix, weeklyDay: outputGate.weeklyDay };
+}
+
+function normalizeDeliveredWeeklyDates(dates, fail = invalid) {
+  if (!Array.isArray(dates) || dates.length === 0 || dates.length > MAX_DELIVERED_WEEKLY_DATES) {
+    fail(`deliveredWeeklyDates must be a list of at most ${MAX_DELIVERED_WEEKLY_DATES} dates`);
+  }
+  return [...new Set(dates.map((value) => normalizeDate(value, fail, "deliveredWeeklyDates entry")))].sort();
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
 function normalizeDestination(destination, fail = invalid) {
@@ -526,6 +601,11 @@ function validateOutcome(snapshot, outcome) {
   if (!outcome || !RUN_STATUSES.has(outcome.status)) invalid("outcome status is unsupported");
   if (outcome.errorCode != null && (typeof outcome.errorCode !== "string" || outcome.errorCode.length > 64)) invalid("outcome error code is invalid");
   if (outcome.errorSummary != null && (typeof outcome.errorSummary !== "string" || outcome.errorSummary.length > 500)) invalid("outcome error summary is invalid");
+  if (outcome.invalidOutput != null && (typeof outcome.invalidOutput !== "string" || !outcome.invalidOutput.length || outcome.invalidOutput.length > 500)) invalid("outcome invalid output is invalid");
+  if (outcome.deliveredMarkers != null && (!Array.isArray(outcome.deliveredMarkers) || outcome.deliveredMarkers.length === 0 || outcome.deliveredMarkers.length > 8
+    || outcome.deliveredMarkers.some((marker) => typeof marker !== "string" || !marker.length || marker.length > 64 || !/^\[[^\]:]+:(?:weekly:\d{4}-\d{2}-\d{2}|change:[a-z0-9-]+)\]$/u.test(marker)))) {
+    invalid("outcome delivered markers are invalid");
+  }
 }
 
 function firstTimeAfter(day, times, after) {
@@ -548,10 +628,10 @@ function normalizeTime(value, fail = invalidState) {
   return value;
 }
 
-function normalizeDate(value, fail = invalid) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) fail("until date is invalid");
+function normalizeDate(value, fail = invalid, name = "until date") {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) fail(`${name} is invalid`);
   const parsed = DateTime.fromISO(value, { zone: "utc" });
-  if (!parsed.isValid || parsed.toISODate() !== value) fail("until date is invalid");
+  if (!parsed.isValid || parsed.toISODate() !== value) fail(`${name} is invalid`);
   return value;
 }
 

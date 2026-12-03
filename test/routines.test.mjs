@@ -8,6 +8,7 @@ import {
   calculateNextRunAt,
   createRoutineScheduler,
   editRoutine,
+  evaluateRoutineOutputGate,
   loadRoutineState,
   mergeRoutineRunOutcome,
   mutateRoutineState,
@@ -456,4 +457,84 @@ test("scheduler blocks a routine after outcome persistence fails", async () => {
   assert.equal(calls, 1);
   assert.deepEqual(errors, ["disk failed"]);
   scheduler.stop();
+});
+
+const GATE = { mention: "<@U1>", markerPrefix: "ab01", weeklyDay: "sunday" };
+const THURSDAY = { occurrenceAt: "2026-12-03T10:00:00.000Z", timezone: "Europe/London" };
+const SUNDAY = { occurrenceAt: "2026-12-06T10:00:00.000Z", timezone: "Europe/London" };
+
+test("output gate classifies routine output by mention-first markers and the Sunday weekly", () => {
+  const classify = (text, when = THURSDAY, deliveredWeeklyDates = []) => evaluateRoutineOutputGate(GATE, text, { ...when, deliveredWeeklyDates });
+
+  assert.deepEqual(classify(""), { action: "silent", markers: [], weeklyDate: "2026-12-03", weeklyRequired: false, weeklySatisfied: true });
+  assert.deepEqual(classify("   "), { action: "silent", markers: [], weeklyDate: "2026-12-03", weeklyRequired: false, weeklySatisfied: true });
+  assert.deepEqual(classify("<@U1> [ab01:change:buyer-reply] Buyer replied."), { action: "post", markers: ["[ab01:change:buyer-reply]"], weeklyDate: "2026-12-03", weeklyRequired: false, weeklySatisfied: true });
+
+  assert.equal(classify("<@U1> All checks reconciled; the quiet rule applies.").action, "invalid");
+  assert.equal(classify("All checks reconciled:\n\n<@U1> [ab01:change:buyer-reply]").action, "invalid");
+  assert.equal(classify("<@U1X> [ab01:change:buyer-reply]").action, "invalid");
+  const malformed = classify("<@U1> [ab01:weekly:2026-13-45]");
+  assert.equal(malformed.action, "invalid");
+  assert.equal(malformed.invalidOutput, "<@U1> [ab01:weekly:2026-13-45]");
+  assert.equal(classify("<@U1> [ab01:change:]").action, "invalid");
+
+  assert.deepEqual(classify("<@U1> [ab01:weekly:2026-12-06] Weekly: continue.", SUNDAY), { action: "post", markers: ["[ab01:weekly:2026-12-06]"], weeklyDate: "2026-12-06", weeklyRequired: true, weeklySatisfied: true });
+  assert.deepEqual(classify("<@U1> [ab01:change:runner-gate] text", SUNDAY), { action: "post", markers: ["[ab01:change:runner-gate]"], weeklyDate: "2026-12-06", weeklyRequired: true, weeklySatisfied: false });
+  assert.equal(classify("recap first\n<@U1> [ab01:weekly:2026-12-06]", SUNDAY).action, "invalid");
+  assert.deepEqual(classify("", SUNDAY), { action: "silent", markers: [], weeklyDate: "2026-12-06", weeklyRequired: true, weeklySatisfied: false });
+  assert.deepEqual(classify("<@U1> [ab01:change:late-note]", SUNDAY, ["2026-12-06"]), { action: "post", markers: ["[ab01:change:late-note]"], weeklyDate: "2026-12-06", weeklyRequired: false, weeklySatisfied: true });
+  assert.deepEqual(classify("<@U1> [ab01:weekly:2026-11-29] stale date", SUNDAY), { action: "post", markers: ["[ab01:weekly:2026-11-29]"], weeklyDate: "2026-12-06", weeklyRequired: true, weeklySatisfied: false });
+  assert.equal(classify("", SUNDAY, ["2026-12-06"]).weeklyRequired, false);
+});
+
+test("output gate config is opt-in, validated, and editable in place", async () => {
+  const paths = pipaPaths(await mkdtemp(path.join(os.tmpdir(), "pipa-routine-gate-")));
+  const gated = normalizeRoutine(candidate({ outputGate: GATE }), NOW);
+  assert.deepEqual(gated.outputGate, GATE);
+  assert.equal(Object.hasOwn(gated, "deliveredWeeklyDates"), false);
+  const ungated = normalizeRoutine(candidate(), NOW);
+  assert.equal(Object.hasOwn(ungated, "outputGate"), false);
+
+  assert.throws(() => normalizeRoutine(candidate({ outputGate: { ...GATE, mention: "Sprock" } }), NOW), /mention/u);
+  assert.throws(() => normalizeRoutine(candidate({ outputGate: { ...GATE, markerPrefix: "ab 01" } }), NOW), /markerPrefix/u);
+  assert.throws(() => normalizeRoutine(candidate({ outputGate: { ...GATE, weeklyDay: "monday" } }), NOW), /weeklyDay/u);
+  assert.throws(() => normalizeRoutine(candidate({ deliveredWeeklyDates: ["2026-13-45"] }), NOW), /deliveredWeeklyDates entry/u);
+  assert.deepEqual(normalizeRoutine(candidate({ deliveredWeeklyDates: ["2026-12-06", "2026-12-06"] }), NOW).deliveredWeeklyDates, ["2026-12-06"]);
+
+  await writePrivateJson(paths.routines, { version: 1, routines: [gated] });
+  const edited = await editRoutine(gated.id, { prompt: "updated", outputGate: null }, { paths, now: NOW });
+  assert.equal(Object.hasOwn(edited, "outputGate"), false);
+  const restored = await editRoutine(gated.id, { outputGate: GATE }, { paths, now: NOW });
+  assert.deepEqual(restored.outputGate, GATE);
+  await assert.rejects(editRoutine(gated.id, { id: "other" }, { paths, now: NOW }), /immutable/u);
+  assert.equal((await loadRoutineState(paths.routines)).routines[0].outputGate.markerPrefix, "ab01");
+});
+
+test("run outcomes retain invalid output and remember delivered weekly dates", async () => {
+  const paths = pipaPaths(await mkdtemp(path.join(os.tmpdir(), "pipa-routine-gate-merge-")));
+  const routine = normalizeRoutine(candidate({ outputGate: GATE }), NOW);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const snapshotFor = (current, trigger = "scheduled") => ({ ...structuredClone(current), trigger, ...(trigger === "scheduled" ? { occurrenceAt: current.nextRunAt } : { occurrenceAt: current.runRequestedAt }) });
+  const completedAt = "2026-08-29T13:05:00.000Z";
+
+  const suppressed = await mergeRoutineRunOutcome(snapshotFor(routine), { status: "failed", errorCode: "invalid_output", errorSummary: "not delivered", invalidOutput: "All checks reconciled." }, completedAt, paths);
+  assert.equal(suppressed.lastRun.errorCode, "invalid_output");
+  assert.equal(suppressed.lastRun.invalidOutput, "All checks reconciled.");
+  assert.equal(Object.hasOwn(suppressed.lastRun, "deliveredMarkers"), false);
+  assert.equal(Object.hasOwn(suppressed, "deliveredWeeklyDates"), false);
+
+  const afterSuppression = (await loadRoutineState(paths.routines)).routines[0];
+  const changeOnly = await mergeRoutineRunOutcome(snapshotFor(afterSuppression), { status: "failed", errorCode: "weekly_not_delivered", errorSummary: "delivered without weekly", deliveredMarkers: ["[ab01:change:buyer-reply]"] }, completedAt, paths);
+  assert.deepEqual(changeOnly.lastRun.deliveredMarkers, ["[ab01:change:buyer-reply]"]);
+  assert.equal(Object.hasOwn(changeOnly, "deliveredWeeklyDates"), false);
+
+  const afterChange = (await loadRoutineState(paths.routines)).routines[0];
+  const weekly = await mergeRoutineRunOutcome(snapshotFor(afterChange), { status: "succeeded", deliveredMarkers: ["[ab01:weekly:2026-08-30]"] }, completedAt, paths);
+  assert.deepEqual(weekly.deliveredWeeklyDates, ["2026-08-30"]);
+  assert.deepEqual(weekly.lastRun.deliveredMarkers, ["[ab01:weekly:2026-08-30]"]);
+  const reloaded = (await loadRoutineState(paths.routines)).routines[0];
+  assert.deepEqual(reloaded.deliveredWeeklyDates, ["2026-08-30"]);
+
+  await assert.rejects(mergeRoutineRunOutcome(snapshotFor(reloaded), { status: "failed", invalidOutput: "x".repeat(501) }, completedAt, paths), /invalid output/u);
+  await assert.rejects(mergeRoutineRunOutcome(snapshotFor(reloaded), { status: "succeeded", deliveredMarkers: ["not a marker"] }, completedAt, paths), /delivered markers/u);
 });

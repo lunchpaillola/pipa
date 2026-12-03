@@ -11,7 +11,7 @@ import { Card, CardText, Chat } from "chat";
 import { checkSlackAppToken, checkSlackToken, createConversationRunner, createPendingInteractions, createPipaSlackAdapter, initializePipa, postResult, slackDestinationId, startPipa as startPipaRuntime } from "../src/app.mjs";
 import { PipaRestartingError, PipaStoppedError, startSocketOpenCodeServer } from "../src/opencode.mjs";
 import { createRuntimeFixture } from "./helpers/runtime-fixture.mjs";
-import { createRoutineScheduler, normalizeRoutine } from "../src/routines.mjs";
+import { createRoutineScheduler, loadRoutineState, normalizeRoutine, requestRoutineRun } from "../src/routines.mjs";
 import { createManifest, createSessionStore, pipaPaths, writePrivateJson } from "../src/state.mjs";
 
 const startPipa = (options) => startPipaRuntime({ routinesEnabled: false, ...(options.config && !options.paths ? { loadCurrentConfig: async () => options.config } : {}), ...options });
@@ -3696,3 +3696,183 @@ async function waitFor(predicate) {
   }
   throw new Error("Timed out waiting for test condition.");
 }
+
+async function startGatedRoutineApp({ routine, outputs, paths, config }) {
+  let intervalTick;
+  let scheduler;
+  let schedulerError;
+  const posts = [];
+  const calls = [];
+  const chat = {
+    onNewMention() {},
+    onSubscribedMessage() {},
+    thread(id) {
+      return {
+        id,
+        channel: { isDM: false, channelVisibility: "private" },
+        adapter: { addReaction: async () => undefined, removeReaction: async () => undefined },
+        subscribe: async () => undefined,
+        post: async (payload) => { posts.push({ id, payload }); return { id: "456.789" }; },
+      };
+    },
+    async initialize() {},
+    async shutdown() {},
+  };
+  const app = await startPipa({
+    paths,
+    config,
+    routinesEnabled: true,
+    routineNow: () => routineNow,
+    setRoutineInterval(callback) { intervalTick = callback; return { unref() {} }; },
+    clearRoutineInterval() {},
+    createRoutineScheduler: (options) => {
+      scheduler = createRoutineScheduler({ ...options, onError: (error) => { schedulerError = error; } });
+      return scheduler;
+    },
+    chat,
+    executor: {
+      async runTurn(input) {
+        calls.push(input);
+        input.onSession(`ses-${calls.length}`);
+        return { text: outputs[calls.length - 1], sessionId: `ses-${calls.length}` };
+      },
+      async abortTurn() {},
+      stopAll() {},
+    },
+    checkSlackToken: async () => ({ ok: true }),
+    sessionStore: { keys: () => [], get: () => null, async set() {} },
+  });
+  return {
+    app, posts, calls, chat,
+    step: async () => { intervalTick(); await scheduler.drain(); },
+    current: async () => (await loadRoutineState(paths.routines)).routines[0],
+    schedulerError: () => schedulerError,
+  };
+}
+
+let routineNow;
+
+test("routine output gate suppresses invalid output and enforces the Sunday weekly", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-gate-app-"));
+  const paths = pipaPaths(home);
+  routineNow = "2026-12-02T09:00:00.000Z";
+  const config = {
+    botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home,
+    allowedSlackChannelIds: ["C123"], allowedSlackUserIds: ["U1"],
+  };
+  await writePrivateJson(paths.config, config);
+  const routine = normalizeRoutine({
+    id: "gated",
+    prompt: "check",
+    schedule: { type: "recurring", frequency: "daily", interval: 1, times: ["10:00"], weekdays: [], until: null },
+    timezone: "Europe/London",
+    destination: { channelId: "C123", threadTs: "1.2" },
+    outputGate: { mention: "<@U1>", markerPrefix: "ab01", weeklyDay: "sunday" },
+  }, routineNow);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const harness = await startGatedRoutineApp({
+    paths, config, routine,
+    outputs: [
+      "All checks reconciled; the quiet rule applies.",
+      "", "",
+      "",
+      "<@U1> [ab01:change:buyer-reply] Buyer replied.",
+      "<@U1> [ab01:weekly:2026-12-06] Weekly: continue.",
+      "",
+    ],
+  });
+
+  routineNow = "2026-12-02T10:00:00.000Z";
+  await harness.step();
+  assert.equal(harness.posts.length, 0, "invalid recap is never posted");
+  assert.equal(harness.calls.length, 1);
+  let current = await harness.current();
+  assert.equal(current.lastRun.status, "failed");
+  assert.equal(current.lastRun.errorCode, "invalid_output");
+  assert.equal(current.lastRun.invalidOutput, "All checks reconciled; the quiet rule applies.");
+  assert.equal(Object.hasOwn(current.lastRun, "deliveredMarkers"), false);
+  assert.equal(Object.hasOwn(current, "deliveredWeeklyDates"), false);
+
+  routineNow = "2026-12-03T10:00:00.000Z";
+  await harness.step();
+  routineNow = "2026-12-04T10:00:00.000Z";
+  await harness.step();
+  routineNow = "2026-12-05T10:00:00.000Z";
+  await harness.step();
+  assert.equal(harness.posts.length, 0, "silent days post nothing");
+  current = await harness.current();
+  assert.equal(current.lastRun.status, "succeeded");
+  assert.equal(current.lastRun.errorCode, null);
+
+  routineNow = "2026-12-06T10:00:00.000Z";
+  await harness.step();
+  assert.equal(harness.calls.length, 5);
+  assert.deepEqual(harness.posts.map((post) => post.payload.markdown), ["<@U1> [ab01:change:buyer-reply] Buyer replied."], "a clean change-only post is delivered");
+  current = await harness.current();
+  assert.equal(current.lastRun.status, "failed");
+  assert.equal(current.lastRun.errorCode, "weekly_not_delivered");
+  assert.deepEqual(current.lastRun.deliveredMarkers, ["[ab01:change:buyer-reply]"]);
+  assert.equal(Object.hasOwn(current, "deliveredWeeklyDates"), false);
+
+  routineNow = "2026-12-06T10:05:00.000Z";
+  await requestRoutineRun("gated", routineNow, paths);
+  await harness.step();
+  assert.deepEqual(harness.posts.map((post) => post.payload.markdown), ["<@U1> [ab01:change:buyer-reply] Buyer replied.", "<@U1> [ab01:weekly:2026-12-06] Weekly: continue."]);
+  current = await harness.current();
+  assert.equal(current.lastRun.status, "succeeded");
+  assert.deepEqual(current.lastRun.deliveredMarkers, ["[ab01:weekly:2026-12-06]"]);
+  assert.deepEqual(current.deliveredWeeklyDates, ["2026-12-06"]);
+
+  routineNow = "2026-12-06T10:10:00.000Z";
+  await requestRoutineRun("gated", routineNow, paths);
+  await harness.step();
+  assert.equal(harness.posts.length, 2, "an already-delivered weekly keeps a later empty run silent and successful");
+  current = await harness.current();
+  assert.equal(current.lastRun.status, "succeeded");
+  assert.equal(current.lastRun.errorCode, null);
+  assert.equal(Object.hasOwn(current.lastRun, "invalidOutput"), false);
+  assert.equal(Object.hasOwn(current.lastRun, "deliveredMarkers"), false);
+  assert.deepEqual(current.deliveredWeeklyDates, ["2026-12-06"]);
+  assert.ifError(harness.schedulerError());
+  await harness.app.shutdown();
+});
+
+test("routines without an output gate keep existing delivery behavior", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-ungated-app-"));
+  const paths = pipaPaths(home);
+  routineNow = "2026-12-02T09:00:00.000Z";
+  const config = {
+    botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home,
+    allowedSlackChannelIds: ["C123"], allowedSlackUserIds: ["U1"],
+  };
+  await writePrivateJson(paths.config, config);
+  const routine = normalizeRoutine({
+    id: "ungated",
+    prompt: "check",
+    schedule: { type: "recurring", frequency: "daily", interval: 1, times: ["10:00"], weekdays: [], until: null },
+    timezone: "Europe/London",
+    destination: { channelId: "C123", threadTs: "1.2" },
+  }, routineNow);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const harness = await startGatedRoutineApp({
+    paths, config, routine,
+    outputs: ["All checks reconciled; the quiet rule applies.", ""],
+  });
+
+  routineNow = "2026-12-02T10:00:00.000Z";
+  await harness.step();
+  assert.deepEqual(harness.posts.map((post) => post.payload.markdown), ["All checks reconciled; the quiet rule applies."], "without a gate the recap still posts as before");
+  let current = await harness.current();
+  assert.equal(current.lastRun.status, "succeeded");
+  assert.equal(current.lastRun.errorCode, null);
+  assert.equal(Object.hasOwn(current.lastRun, "invalidOutput"), false);
+  assert.equal(Object.hasOwn(current.lastRun, "deliveredMarkers"), false);
+
+  routineNow = "2026-12-03T10:00:00.000Z";
+  await harness.step();
+  assert.equal(harness.posts.length, 1, "empty output still posts nothing");
+  current = await harness.current();
+  assert.equal(current.lastRun.status, "succeeded");
+  assert.ifError(harness.schedulerError());
+  await harness.app.shutdown();
+});
