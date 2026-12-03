@@ -14,6 +14,7 @@ import {
   mutateRoutineState,
   normalizeRoutine,
   reconcileRoutineState,
+  recordDeliveredWeeklyDates,
   requestRoutineRun,
 } from "../src/routines.mjs";
 import { pipaPaths, writePrivateJson } from "../src/state.mjs";
@@ -485,6 +486,14 @@ test("output gate classifies routine output by mention-first markers and the Sun
   assert.deepEqual(classify("<@U1> [ab01:change:late-note]", SUNDAY, ["2026-12-06"]), { action: "post", markers: ["[ab01:change:late-note]"], weeklyDate: "2026-12-06", weeklyRequired: false, weeklySatisfied: true });
   assert.deepEqual(classify("<@U1> [ab01:weekly:2026-11-29] stale date", SUNDAY), { action: "post", markers: ["[ab01:weekly:2026-11-29]"], weeklyDate: "2026-12-06", weeklyRequired: true, weeklySatisfied: false });
   assert.equal(classify("", SUNDAY, ["2026-12-06"]).weeklyRequired, false);
+
+  // Marker parsing must accept exactly what receipt validation accepts: at most 8 markers of at most 64 chars.
+  assert.equal(classify(`<@U1> ${Array.from({ length: 9 }, (_, index) => `[ab01:change:note-${index}]`).join(" ")}`).action, "invalid");
+  const eight = `<@U1> ${Array.from({ length: 8 }, (_, index) => `[ab01:change:note-${index}]`).join(" ")}`;
+  assert.equal(classify(eight).action, "post");
+  assert.equal(classify(eight).markers.length, 8);
+  assert.equal(classify(`<@U1> [ab01:change:${"x".repeat(51)}]`).action, "invalid");
+  assert.equal(classify(`<@U1> [ab01:change:${"x".repeat(50)}]`).action, "post");
 });
 
 test("output gate config is opt-in, validated, and editable in place", async () => {
@@ -537,4 +546,34 @@ test("run outcomes retain invalid output and remember delivered weekly dates", a
 
   await assert.rejects(mergeRoutineRunOutcome(snapshotFor(reloaded), { status: "failed", invalidOutput: "x".repeat(501) }, completedAt, paths), /invalid output/u);
   await assert.rejects(mergeRoutineRunOutcome(snapshotFor(reloaded), { status: "succeeded", deliveredMarkers: ["not a marker"] }, completedAt, paths), /delivered markers/u);
+});
+
+test("delivered weekly memory survives superseded occurrences and rejects foreign dates", async () => {
+  const paths = pipaPaths(await mkdtemp(path.join(os.tmpdir(), "pipa-routine-gate-memory-")));
+  const routine = normalizeRoutine(candidate({ outputGate: GATE }), NOW);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const completedAt = "2026-08-29T13:05:00.000Z";
+
+  const foreign = await mergeRoutineRunOutcome(
+    { ...structuredClone(routine), trigger: "scheduled", occurrenceAt: routine.nextRunAt },
+    { status: "succeeded", deliveredMarkers: ["[ab01:weekly:2026-08-23]", "[ab01:weekly:2026-09-06]"] },
+    completedAt, paths,
+  );
+  assert.deepEqual(foreign.lastRun.deliveredMarkers, ["[ab01:weekly:2026-08-23]", "[ab01:weekly:2026-09-06]"], "the receipt keeps what was delivered");
+  assert.equal(Object.hasOwn(foreign, "deliveredWeeklyDates"), false, "stale and future weekly dates never enter the memory");
+
+  await requestRoutineRun(routine.id, "2026-08-29T12:00:00.000Z", paths);
+  await requestRoutineRun(routine.id, "2026-08-29T12:00:00.100Z", paths);
+  const current = (await loadRoutineState(paths.routines)).routines[0];
+  const superseded = await mergeRoutineRunOutcome(
+    { ...structuredClone(current), trigger: "run-now", occurrenceAt: "2026-08-29T12:00:00.000Z", runRequestedAt: "2026-08-29T12:00:00.000Z" },
+    { status: "succeeded", deliveredMarkers: ["[ab01:weekly:2026-08-29]"] },
+    completedAt, paths,
+  );
+  assert.equal(superseded, null, "a superseded occurrence owns no receipt");
+  assert.deepEqual((await loadRoutineState(paths.routines)).routines[0].deliveredWeeklyDates, ["2026-08-29"], "but its delivered weekly is still recorded");
+
+  assert.equal(await recordDeliveredWeeklyDates(routine.id, ["[ab01:weekly:2026-08-30]"], "2026-08-29T12:00:00.000Z", "America/New_York", paths), false, "the delivery-time recorder rejects foreign dates too");
+  assert.equal(await recordDeliveredWeeklyDates(routine.id, ["[ab01:weekly:2026-08-29]"], "2026-08-29T13:00:00.000Z", "America/New_York", paths), true);
+  assert.deepEqual((await loadRoutineState(paths.routines)).routines[0].deliveredWeeklyDates, ["2026-08-29"]);
 });

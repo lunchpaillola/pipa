@@ -21,17 +21,44 @@ export function evaluateRoutineOutputGate(outputGate, text, { occurrenceAt, time
   const trimmed = typeof text === "string" ? text.trim() : "";
   if (!trimmed) return { action: "silent", markers: [], weeklyDate, weeklyRequired, weeklySatisfied: !weeklyRequired };
   const mentionFirst = new RegExp(`^${escapeRegExp(gate.mention)}(?=$|\\s|\\[)`, "u").test(trimmed);
-  const markers = new Set();
+  const found = [];
   for (const match of trimmed.matchAll(new RegExp(`\\[${gate.markerPrefix}:weekly:(\\d{4}-\\d{2}-\\d{2})\\]`, "gu"))) {
     const parsed = DateTime.fromISO(match[1], { zone: "utc" });
-    if (parsed.isValid && parsed.toISODate() === match[1]) markers.add(match[0]);
+    if (parsed.isValid && parsed.toISODate() === match[1]) found.push(match[0]);
   }
-  for (const match of trimmed.matchAll(new RegExp(`\\[${gate.markerPrefix}:change:([a-z0-9-]+)\\]`, "gu"))) markers.add(match[0]);
-  if (!mentionFirst || markers.size === 0) {
+  for (const match of trimmed.matchAll(new RegExp(`\\[${gate.markerPrefix}:change:([a-z0-9-]+)\\]`, "gu"))) found.push(match[0]);
+  // Receipt validation caps markers at 8 x 64 chars; parse with the same caps so a post can never outgrow its receipt.
+  const markers = [...new Set(found.filter((marker) => marker.length <= 64))];
+  if (!mentionFirst || markers.length === 0 || markers.length > 8) {
     return { action: "invalid", markers: [], weeklyDate, weeklyRequired, weeklySatisfied: !weeklyRequired, invalidOutput: trimmed.slice(0, 500) };
   }
-  const weeklySatisfied = !weeklyRequired || markers.has(`[${gate.markerPrefix}:weekly:${weeklyDate}]`);
-  return { action: "post", markers: [...markers], weeklyDate, weeklyRequired, weeklySatisfied };
+  const weeklySatisfied = !weeklyRequired || markers.includes(`[${gate.markerPrefix}:weekly:${weeklyDate}]`);
+  return { action: "post", markers, weeklyDate, weeklyRequired, weeklySatisfied };
+}
+
+// A delivered weekly memory must only ever hold dates that were delivered on their own occurrence;
+// stale or future markers in a post never satisfy another day's requirement.
+function appendDeliveredWeekly(routine, deliveredMarkers, localDate) {
+  const dates = (deliveredMarkers ?? [])
+    .map((marker) => marker.match(/^\[[^\]:]+:weekly:(\d{4}-\d{2}-\d{2})\]$/u)?.[1])
+    .filter((date) => date === localDate);
+  if (!dates.length) return false;
+  routine.deliveredWeeklyDates = [...new Set([...(routine.deliveredWeeklyDates ?? []), ...dates])].sort().slice(-MAX_DELIVERED_WEEKLY_DATES);
+  return true;
+}
+
+// Persists a delivered weekly at delivery time, before the scheduler's receipt merge,
+// so a later bookkeeping failure cannot make an already-delivered weekly appear missing.
+export async function recordDeliveredWeeklyDates(id, deliveredMarkers, occurrenceAt, timezone, paths = pipaPaths()) {
+  const localDate = parseTimestamp(occurrenceAt, "occurrenceAt").setZone(timezone).toISODate();
+  let recorded = false;
+  await mutateRoutineState((state) => {
+    const routine = state.routines.find((item) => item.id === id);
+    if (!routine) return false;
+    recorded = appendDeliveredWeekly(routine, deliveredMarkers, localDate);
+    return recorded;
+  }, paths);
+  return recorded;
 }
 
 export function calculateNextRunAt(schedule, timezone, strictAfter, anchor = strictAfter) {
@@ -309,21 +336,27 @@ export async function reconcileRoutines(now = DateTime.utc().toISO(), paths = pi
 export async function mergeRoutineRunOutcome(snapshot, outcome, completedAt = DateTime.utc().toISO(), paths = pipaPaths()) {
   validateOutcome(snapshot, outcome);
   const completed = canonicalTimestamp(completedAt, "completedAt");
+  // Snapshots are routine clones, but older callers may omit the timezone; without it no weekly memory can be keyed.
+  const localDate = snapshot.timezone === undefined
+    ? null
+    : parseTimestamp(snapshot.occurrenceAt, "occurrenceAt").setZone(snapshot.timezone).toISODate();
   let merged = null;
   await mutateRoutineState((state) => {
     const routine = state.routines.find((item) => item.id === snapshot.id);
     if (!routine) return false;
+    // A delivered post already happened; its weekly memory must persist even when this occurrence no longer owns its receipt.
+    const recorded = appendDeliveredWeekly(routine, outcome.deliveredMarkers, localDate);
     const denialStillOwned = (snapshot.status === undefined || routine.status === snapshot.status)
       && (snapshot.destination === undefined || JSON.stringify(routine.destination) === JSON.stringify(snapshot.destination));
 
     if (snapshot.trigger === "run-now") {
-      if (routine.runRequestedAt !== snapshot.runRequestedAt) return false;
+      if (routine.runRequestedAt !== snapshot.runRequestedAt) return recorded;
       routine.runRequestedAt = null;
     } else {
       const ownsOccurrence = routine.status === "active"
         && routine.nextRunAt === snapshot.occurrenceAt
         && JSON.stringify(routine.schedule) === JSON.stringify(snapshot.schedule);
-      if (!ownsOccurrence) return false;
+      if (!ownsOccurrence) return recorded;
       if (routine.schedule.type === "once") {
         routine.status = "completed";
         routine.nextRunAt = null;
@@ -335,12 +368,6 @@ export async function mergeRoutineRunOutcome(snapshot, outcome, completedAt = Da
     if (outcome.status === "denied" && denialStillOwned) {
       routine.status = "inactive";
       routine.nextRunAt = null;
-    }
-    const deliveredWeekly = (outcome.deliveredMarkers ?? [])
-      .map((marker) => marker.match(/^\[[^\]:]+:weekly:(\d{4}-\d{2}-\d{2})\]$/u)?.[1])
-      .filter((date) => date !== undefined);
-    if (deliveredWeekly.length) {
-      routine.deliveredWeeklyDates = [...new Set([...(routine.deliveredWeeklyDates ?? []), ...deliveredWeekly])].sort().slice(-MAX_DELIVERED_WEEKLY_DATES);
     }
     routine.lastRun = {
       trigger: snapshot.trigger,
@@ -598,6 +625,7 @@ function validateOutcome(snapshot, outcome) {
   requiredString(snapshot.id, "snapshot id");
   if (snapshot.trigger !== "scheduled" && snapshot.trigger !== "run-now") invalid("snapshot trigger is unsupported");
   if (snapshot.trigger === "run-now" && snapshot.runRequestedAt !== snapshot.occurrenceAt) invalid("run-now marker must own its occurrence");
+  canonicalTimestamp(snapshot.occurrenceAt, "snapshot occurrenceAt");
   if (!outcome || !RUN_STATUSES.has(outcome.status)) invalid("outcome status is unsupported");
   if (outcome.errorCode != null && (typeof outcome.errorCode !== "string" || outcome.errorCode.length > 64)) invalid("outcome error code is invalid");
   if (outcome.errorSummary != null && (typeof outcome.errorSummary !== "string" || outcome.errorSummary.length > 500)) invalid("outcome error summary is invalid");

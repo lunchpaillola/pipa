@@ -3697,7 +3697,7 @@ async function waitFor(predicate) {
   throw new Error("Timed out waiting for test condition.");
 }
 
-async function startGatedRoutineApp({ routine, outputs, paths, config }) {
+async function startGatedRoutineApp({ routine, outputs, paths, config, mergeOutcome }) {
   let intervalTick;
   let scheduler;
   let schedulerError;
@@ -3726,7 +3726,7 @@ async function startGatedRoutineApp({ routine, outputs, paths, config }) {
     setRoutineInterval(callback) { intervalTick = callback; return { unref() {} }; },
     clearRoutineInterval() {},
     createRoutineScheduler: (options) => {
-      scheduler = createRoutineScheduler({ ...options, onError: (error) => { schedulerError = error; } });
+      scheduler = createRoutineScheduler({ ...options, ...(mergeOutcome ? { mergeOutcome } : {}), onError: (error) => { schedulerError = error; } });
       return scheduler;
     },
     chat,
@@ -3734,7 +3734,8 @@ async function startGatedRoutineApp({ routine, outputs, paths, config }) {
       async runTurn(input) {
         calls.push(input);
         input.onSession(`ses-${calls.length}`);
-        return { text: outputs[calls.length - 1], sessionId: `ses-${calls.length}` };
+        const output = outputs[calls.length - 1];
+        return { text: output.text, files: output.files ?? [], sessionId: `ses-${calls.length}` };
       },
       async abortTurn() {},
       stopAll() {},
@@ -3773,12 +3774,13 @@ test("routine output gate suppresses invalid output and enforces the Sunday week
   const harness = await startGatedRoutineApp({
     paths, config, routine,
     outputs: [
-      "All checks reconciled; the quiet rule applies.",
-      "", "",
-      "",
-      "<@U1> [ab01:change:buyer-reply] Buyer replied.",
-      "<@U1> [ab01:weekly:2026-12-06] Weekly: continue.",
-      "",
+      { text: "All checks reconciled; the quiet rule applies." },
+      { text: "   " },
+      { text: "", files: [{ name: "sample.txt", size: 16 }] },
+      { text: "" },
+      { text: "<@U1> [ab01:change:buyer-reply] Buyer replied." },
+      { text: "<@U1> [ab01:weekly:2026-12-06] Weekly: continue." },
+      { text: "" },
     ],
   });
 
@@ -3795,8 +3797,16 @@ test("routine output gate suppresses invalid output and enforces the Sunday week
 
   routineNow = "2026-12-03T10:00:00.000Z";
   await harness.step();
+  assert.equal(harness.posts.length, 0, "whitespace output never reaches postResult");
+  current = await harness.current();
+  assert.equal(current.lastRun.status, "succeeded");
+
   routineNow = "2026-12-04T10:00:00.000Z";
   await harness.step();
+  assert.equal(harness.posts.length, 0, "attached files never post on a silent gated run");
+  current = await harness.current();
+  assert.equal(current.lastRun.status, "succeeded");
+
   routineNow = "2026-12-05T10:00:00.000Z";
   await harness.step();
   assert.equal(harness.posts.length, 0, "silent days post nothing");
@@ -3856,7 +3866,7 @@ test("routines without an output gate keep existing delivery behavior", async ()
   await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
   const harness = await startGatedRoutineApp({
     paths, config, routine,
-    outputs: ["All checks reconciled; the quiet rule applies.", ""],
+    outputs: [{ text: "All checks reconciled; the quiet rule applies." }, { text: "" }],
   });
 
   routineNow = "2026-12-02T10:00:00.000Z";
@@ -3874,5 +3884,39 @@ test("routines without an output gate keep existing delivery behavior", async ()
   current = await harness.current();
   assert.equal(current.lastRun.status, "succeeded");
   assert.ifError(harness.schedulerError());
+  await harness.app.shutdown();
+});
+
+test("a delivered weekly is recorded at delivery time even when receipt bookkeeping fails", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-gate-bookkeeping-"));
+  const paths = pipaPaths(home);
+  routineNow = "2026-12-02T09:00:00.000Z";
+  const config = {
+    botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home,
+    allowedSlackChannelIds: ["C123"], allowedSlackUserIds: ["U1"],
+  };
+  await writePrivateJson(paths.config, config);
+  const routine = normalizeRoutine({
+    id: "gated-bookkeeping",
+    prompt: "check",
+    schedule: { type: "recurring", frequency: "daily", interval: 1, times: ["10:00"], weekdays: [], until: null },
+    timezone: "Europe/London",
+    destination: { channelId: "C123", threadTs: "1.2" },
+    outputGate: { mention: "<@U1>", markerPrefix: "ab01", weeklyDay: "sunday" },
+  }, routineNow);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const harness = await startGatedRoutineApp({
+    paths, config, routine,
+    outputs: [{ text: "<@U1> [ab01:weekly:2026-12-02] Weekly: continue." }],
+    mergeOutcome: async () => { throw new Error("receipt write failed"); },
+  });
+
+  routineNow = "2026-12-02T10:00:00.000Z";
+  await harness.step();
+  assert.deepEqual(harness.posts.map((post) => post.payload.markdown), ["<@U1> [ab01:weekly:2026-12-02] Weekly: continue."], "the weekly was delivered");
+  const current = await harness.current();
+  assert.deepEqual(current.deliveredWeeklyDates, ["2026-12-02"], "delivery-time recording survives the failed receipt merge");
+  assert.equal(current.lastRun, null, "the failed merge owns no receipt");
+  assert.ok(harness.schedulerError(), "the bookkeeping failure is surfaced, not silent");
   await harness.app.shutdown();
 });

@@ -10,7 +10,7 @@ import { formQuestion, textAnswer } from "./slack-forms.mjs";
 import { safeError } from "./errors.mjs";
 import { warnMissingSlackScopes } from "./slack-permissions.mjs";
 import { checkOpenCodeConnection, createOpenCodeExecutor, MAX_ATTACHMENT_BYTES, parseOpenCodeVersion, PipaRestartingError, PipaStoppedError, runOpenCodeVersion, startSocketOpenCodeServer } from "./opencode.mjs";
-import { assertRoutineDestinationAllowed, createRoutineScheduler, evaluateRoutineOutputGate, loadRoutineState } from "./routines.mjs";
+import { assertRoutineDestinationAllowed, createRoutineScheduler, evaluateRoutineOutputGate, loadRoutineState, recordDeliveredWeeklyDates } from "./routines.mjs";
 
 class RoutineDeniedError extends Error {}
 
@@ -179,10 +179,18 @@ export async function startPipa(options = {}) {
           invalidOutput: gate.invalidOutput,
         };
       }
+      if (gate && gate.action !== "post") {
+        // Silence must bypass postResult entirely: whitespace text or attached files would otherwise post.
+        if (gate.weeklyRequired) {
+          return { status: "failed", errorCode: "weekly_not_delivered", errorSummary: `Routine produced no output; the required weekly marker for ${gate.weeklyDate} was not delivered.` };
+        }
+        return { status: "succeeded" };
+      }
       try {
         await authorize();
         if (signal.aborted) throw signal.reason;
         const message = await postResult(thread, result, signal);
+        if (signal.aborted) throw signal.reason;
         const threadTs = snapshot.destination.threadTs ?? message?.id;
         if (threadTs && result.sessionId) {
           const conversationKey = slackDestinationId({ channelId: snapshot.destination.channelId, threadTs });
@@ -194,14 +202,13 @@ export async function startPipa(options = {}) {
         if (error instanceof RoutineDeniedError) return { status: "denied", errorCode: "destination_denied", errorSummary: "Routine destination is no longer allowed." };
         return { status: "failed", errorCode: "delivery_failed", errorSummary: "Routine result delivery failed." };
       }
-      if (gate?.action === "post") {
+      // Record delivery at delivery time so a later receipt failure cannot make a delivered weekly appear missing.
+      if (gate) {
+        await recordDeliveredWeeklyDates(snapshot.id, gate.markers, snapshot.occurrenceAt, snapshot.timezone, paths).catch(() => undefined);
         if (gate.weeklyRequired && !gate.weeklySatisfied) {
           return { status: "failed", errorCode: "weekly_not_delivered", errorSummary: `Routine output was delivered, but it did not include the required weekly marker for ${gate.weeklyDate}.`, deliveredMarkers: gate.markers };
         }
         return { status: "succeeded", deliveredMarkers: gate.markers };
-      }
-      if (gate?.weeklyRequired) {
-        return { status: "failed", errorCode: "weekly_not_delivered", errorSummary: `Routine produced no output; the required weekly marker for ${gate.weeklyDate} was not delivered.` };
       }
       return { status: "succeeded" };
     },
