@@ -2452,19 +2452,10 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   const posts = [];
   const calls = [];
   const sessions = new Map();
-  const held = Promise.withResolvers();
-  const finish = Promise.withResolvers();
   const capabilities = { backgroundResponses: true };
   const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: [] };
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pipa-dispatch-"));
   const paths = pipaPaths(cwd);
-  let now = "2026-08-29T12:00:00.000Z";
-  let scheduler;
-  await writePrivateJson(paths.routines, { version: 1, routines: [normalizeRoutine({
-    id: "overlap", prompt: "scheduled overlap", timezone: "UTC",
-    destination: { channelId: "C3", threadTs: "200.000001" },
-    schedule: { type: "once", at: "2026-08-29T13:00:00Z" },
-  }, now)] });
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const app = await startPipa({
     chat: { onNewMention() {}, onSubscribedMessage() {},
@@ -2479,16 +2470,12 @@ test("local dispatch uses the routine destination policy and reports delivery fa
     config,
     paths,
     loadCurrentConfig: async () => config,
-    routinesEnabled: true,
-    routineNow: () => now,
-    createRoutineScheduler: (options) => (scheduler = createRoutineScheduler(options)),
     sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, id) => { sessions.set(key, id); } },
-    executor: { capabilities, stopAll: () => finish.resolve(), runTurn: async (input) => {
+    executor: { capabilities, stopAll() {}, runTurn: async (input) => {
       calls.push(input);
       const sessionId = `ses_${input.prompt}`;
       await input.onSession(sessionId);
       if (input.prompt === "revoked") config.allowedSlackChannelIds = ["C3"];
-      if (input.prompt === "hold") { held.resolve(); await finish.promise; }
       return { sessionId, text: input.prompt === "empty" ? "" : input.prompt };
     } },
   });
@@ -2506,8 +2493,9 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   assert.deepEqual(outcomes.map(({ status, errorCode }) => [status, errorCode]), [["failed", "delivery_failed"], ["succeeded", undefined]]);
   assert.deepEqual(calls.map(({ prompt }) => prompt).sort(), ["delivered", "undelivered"]);
   assert.equal(calls.find(({ prompt }) => prompt === "delivered").workingDirectory, await realpath(cwd));
-  assert.deepEqual(posts, [["slack:C3:100.000001", { markdown: "delivered" }]]);
-  assert.equal(sessions.get("slack:C3:100.000001"), "ses_delivered");
+  assert.deepEqual(posts, [["slack:C3:", { markdown: "delivered" }]]);
+  assert.equal(sessions.get("slack:C3:101.000001"), "ses_delivered");
+  assert.equal(sessions.has("slack:C3:100.000001"), false, "a supplied thread ID never redirects dispatch");
   const [revoked] = await app.dispatch([{ channel: "C2", prompt: "revoked" }]);
   assert.equal(revoked.errorCode, "destination_denied");
   assert.equal(revoked.sessionId, "ses_revoked");
@@ -2515,22 +2503,9 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   assert.equal(denied.errorCode, "destination_denied");
   assert.deepEqual(calls.slice(2).map(({ prompt }) => prompt), ["revoked"]);
 
-  const destination = { channel: "C3", threadTs: "200.000001" };
-  const first = app.dispatch([{ ...destination, prompt: "hold" }]);
-  await held.promise;
-  const [busy] = await app.dispatch([{ ...destination, prompt: "do not start" }]);
-  now = "2026-08-29T13:00:00.000Z";
-  await scheduler.tick();
-  await scheduler.drain();
-  const { routines: [overlap] } = JSON.parse(await readFile(paths.routines, "utf8"));
-  assert.equal(overlap.lastRun.errorCode, "destination_busy");
-  finish.resolve();
-  assert.equal(busy.errorCode, "destination_busy");
-  assert.equal((await first)[0].status, "succeeded");
-
-  const [empty] = await app.dispatch([{ ...destination, prompt: "empty" }]);
+  const [empty] = await app.dispatch([{ channel: "C3", prompt: "empty" }]);
   assert.equal(empty.errorCode, "no_result");
-  assert.equal(sessions.get("slack:C3:200.000001"), "ses_hold");
+  assert.equal(posts.length, 1);
   const [relative] = await app.dispatch([{ channel: "C3", workingDirectory: ".", prompt: "relative" }]);
   assert.match(relative.errorSummary, /absolute/u);
   if (process.platform === "win32") {
@@ -2540,7 +2515,7 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   capabilities.backgroundResponses = false;
   const [legacy] = await app.dispatch([{ channel: "C3", workingDirectory: cwd, prompt: "v1 alternate workspace" }]);
   assert.match(legacy.errorSummary, /require OpenCode V2/u);
-  assert.deepEqual(calls.slice(3).map(({ prompt }) => prompt), ["hold", "empty"]);
+  assert.deepEqual(calls.slice(3).map(({ prompt }) => prompt), ["empty"]);
 });
 
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {

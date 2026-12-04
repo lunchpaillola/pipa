@@ -97,22 +97,10 @@ export async function startPipa(options = {}) {
   const interactions = createPendingInteractions(config.allowedSlackUserIds);
   const pendingReactions = new Map();
   const dispatches = new Set();
-  const activeResultThreads = new Set();
   const dispatchShutdown = new AbortController();
   const destinationDenied = (error) => ({ status: "denied", errorCode: "destination_denied", errorSummary: error.message || "Slack destination is not allowed." });
 
-  async function runAndDeliver(task, options) {
-    const key = task.destination.threadTs && slackDestinationId(task.destination);
-    if (!key) return executeAndDeliver(task, options);
-    if (activeResultThreads.has(key)) {
-      return { status: "failed", errorCode: "destination_busy", errorSummary: "Another run is using this Slack thread." };
-    }
-    activeResultThreads.add(key);
-    try { return await executeAndDeliver(task, options); }
-    finally { activeResultThreads.delete(key); }
-  }
-
-  async function executeAndDeliver(task, { authorize, signal, onSession, abort, requesterId = "" }) {
+  async function runAndDeliver(task, { authorize, signal, onSession, abort, requesterId = "" }) {
     try {
       await authorize();
     } catch (error) {
@@ -263,11 +251,10 @@ export async function startPipa(options = {}) {
     const pending = Promise.all(tasks.map(async (task, index) => {
       const failure = (errorCode, errorSummary) => ({ status: "failed", errorCode, errorSummary });
       if (!task || typeof task.prompt !== "string" || !task.prompt.trim()
-        || typeof task.channel !== "string" || !/^[CG][A-Z0-9]+$/u.test(task.channel)
-        || (task.threadTs != null && (typeof task.threadTs !== "string" || !/^\d+\.\d+$/u.test(task.threadTs)))) {
+        || typeof task.channel !== "string" || !/^[CG][A-Z0-9]+$/u.test(task.channel)) {
         return { index, ...failure("invalid_task", "Invalid prompt or Slack destination.") };
       }
-      const destination = { channelId: task.channel, threadTs: task.threadTs };
+      const destination = { channelId: task.channel };
       const controller = new AbortController();
       const signal = AbortSignal.any([dispatchShutdown.signal, controller.signal]);
       const authorizeTask = async () => {
