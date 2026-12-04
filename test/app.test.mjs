@@ -13,7 +13,7 @@ import { PipaRestartingError, PipaStoppedError, startSocketOpenCodeServer } from
 import { createRuntimeFixture } from "./helpers/runtime-fixture.mjs";
 import { createRoutineScheduler, normalizeRoutine } from "../src/routines.mjs";
 import { acquireInstanceLock, createManifest, createSessionStore, pipaPaths, writePrivateJson } from "../src/state.mjs";
-import { dispatchBatch, startDispatchEndpoint } from "../src/dispatch.mjs";
+import { dispatchBatch, readDispatchFile, startDispatchEndpoint } from "../src/dispatch.mjs";
 
 const startPipa = (options) => startPipaRuntime({ routinesEnabled: false, ...(options.config && !options.paths ? { loadCurrentConfig: async () => options.config } : {}), ...options });
 const slackBotScopes = ["commands", "files:read", "app_mentions:read", "assistant:write", "channels:history", "channels:read", "chat:write", "groups:history", "groups:read", "reactions:write", "users:read", "files:write"];
@@ -2460,6 +2460,8 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   const posts = [];
   const calls = [];
   const sessions = new Map();
+  const waiting = Promise.withResolvers();
+  const longResult = `${"a".repeat(3400)}\n${"b".repeat(3400)}`;
   const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: [] };
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pipa-dispatch-"));
   const paths = pipaPaths(cwd);
@@ -2469,6 +2471,7 @@ test("local dispatch uses the routine destination policy and reports delivery fa
       thread: (id) => ({ subscribe: async () => {}, post: async (value) => {
         if (id === "slack:C2:") throw new Error("Slack disconnected");
         posts.push([id, value]);
+        if (value.markdown?.startsWith("b".repeat(100))) throw new Error("Second Slack post failed");
         return { id: "101.000001" };
       } }),
       initialize: async () => {}, shutdown: async () => {} },
@@ -2482,15 +2485,25 @@ test("local dispatch uses the routine destination policy and reports delivery fa
       const sessionId = `ses_${input.prompt}`;
       await input.onSession(sessionId);
       if (input.prompt === "revoked") config.allowedSlackChannelIds = ["C3"];
+      if (input.prompt === "long") return { sessionId, text: longResult };
+      if (input.prompt === "failed") throw new Error("Provider quota exhausted for xoxb-private");
+      if (input.prompt === "waiting") {
+        waiting.resolve();
+        await new Promise((resolve) => input.signal.addEventListener("abort", resolve, { once: true }));
+        input.signal.throwIfAborted();
+      }
       return { sessionId, text: input.prompt === "empty" ? "" : input.prompt };
     } },
   });
   t.after(() => app.shutdown());
   const releaseLock = await acquireInstanceLock(paths.lock);
   const stopEndpoint = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, paths);
-  t.after(async () => { await stopEndpoint(); await releaseLock(); });
+  let endpointStopped;
+  t.after(async () => { await (endpointStopped ?? stopEndpoint()); await releaseLock(); });
   const { port } = JSON.parse(await readFile(path.join(paths.directory, "dispatch.json"), "utf8"));
-  const unauthorized = await fetch(`http://127.0.0.1:${port}`, { method: "POST", body: '[{"channel":"C3","prompt":"outside"}]' });
+  const unauthorized = await fetch(`http://127.0.0.1:${port}`, {
+    method: "POST", headers: { connection: "close" }, body: '[{"channel":"C3","prompt":"outside"}]',
+  });
   assert.equal(unauthorized.status, 404);
   const outcomes = await dispatchBatch(JSON.stringify([
     { channel: "C2", prompt: "undelivered" },
@@ -2513,6 +2526,31 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   assert.equal(empty.errorCode, "no_result");
   assert.equal(posts.length, 1);
   assert.deepEqual(calls.slice(3).map(({ prompt }) => prompt), ["empty"]);
+
+  const [partial] = await app.dispatch([{ channel: "C3", prompt: "long" }]);
+  assert.equal(partial.errorCode, "delivery_failed");
+  assert.match(partial.threadUrl, /\/C3\/p101000001$/u);
+  assert.deepEqual(posts.slice(1), [
+    ["slack:C3:", { markdown: "a".repeat(3400) }],
+    ["slack:C3:101.000001", { markdown: "b".repeat(3400) }],
+  ]);
+  assert.equal(sessions.get("slack:C3:101.000001"), "ses_long");
+  const [failed] = await app.dispatch([{ channel: "C3", prompt: "failed" }]);
+  assert.equal(failed.errorSummary, "Provider quota exhausted for [redacted]");
+
+  const file = path.join(cwd, "batch.json");
+  await writeFile(file, Buffer.alloc(1024 * 1024));
+  assert.equal((await readDispatchFile(file)).length, 1024 * 1024);
+  await writeFile(file, Buffer.alloc(1024 * 1024 + 1));
+  await assert.rejects(readDispatchFile(file), /exceeds 1 MiB/u);
+
+  const pending = dispatchBatch('[{"channel":"C3","prompt":"waiting"},{"channel":"C3","prompt":"quick"}]', paths);
+  await waiting.promise;
+  await waitFor(() => sessions.get("slack:C3:101.000001") === "ses_quick");
+  app.stop();
+  endpointStopped = stopEndpoint();
+  assert.deepEqual((await pending).map(({ status, errorCode }) => errorCode ?? status), ["aborted", "succeeded"]);
+  await endpointStopped;
 });
 
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {

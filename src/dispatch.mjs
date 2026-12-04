@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import path from "node:path";
@@ -6,6 +7,17 @@ import { pipaPaths, readInstanceLock, verifyInstanceOwner, writePrivateJson } fr
 
 const maxBytes = 1024 * 1024;
 const endpointFile = (paths) => path.join(paths.directory, "dispatch.json");
+
+export async function readDispatchFile(file) {
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of createReadStream(file, { end: maxBytes })) {
+    bytes += chunk.length;
+    if (bytes > maxBytes) throw new Error("The dispatch file exceeds 1 MiB.");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
 
 // The local profile owner can already run routines and OpenCode. No Slack
 // identity or credentials cross this endpoint.
@@ -46,10 +58,14 @@ export async function startDispatchEndpoint(dispatch, generation, paths = pipaPa
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  const stop = () => {
-    server.close();
-    server.closeAllConnections();
-    return rm(file, { force: true });
+  const stop = async () => {
+    const timeout = setTimeout(() => server.closeAllConnections(), 15_000);
+    try {
+      await new Promise((resolve) => server.close(resolve));
+    } finally {
+      clearTimeout(timeout);
+      await rm(file, { force: true });
+    }
   };
   try {
     await writePrivateJson(file, { port: server.address().port, token, generation });
@@ -80,7 +96,7 @@ export async function dispatchBatch(input, paths = pipaPaths()) {
   try {
     // A batch can take longer than fetch's implicit response-header deadline.
     response = await new Promise((resolve, reject) => {
-      const pending = request({ host: "127.0.0.1", port, method: "POST",
+      const pending = request({ host: "127.0.0.1", port, method: "POST", agent: false,
         headers: { authorization: `Bearer ${token}`, "content-length": Buffer.byteLength(input) },
       }, resolve);
       pending.once("error", reject);

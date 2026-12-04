@@ -14,7 +14,7 @@ import { initializePipa, startPipa } from "../src/app.mjs";
 import { PipaRestartingError, startOpenCodeServer } from "../src/opencode.mjs";
 import { createRoutine, deleteRoutine, editRoutine, loadRoutineState, requestRoutineRun } from "../src/routines.mjs";
 import { requestRestart, restartStatus, startRestartWatcher, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
-import { dispatchBatch, startDispatchEndpoint } from "../src/dispatch.mjs";
+import { dispatchBatch, readDispatchFile, startDispatchEndpoint } from "../src/dispatch.mjs";
 
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 
@@ -39,14 +39,14 @@ async function main(argv = process.argv.slice(2), io = { input: stdin, output: s
 async function dispatch(argv, io) {
   const usage = `Usage: pipa dispatch --file <tasks.json>
 Run an approved batch in parallel on the running local Pipa Socket profile.
-Provide a JSON array of tasks, each with prompt and channel (Slack ID).
+Provide a JSON array of at most 1 MiB, with prompt and channel (Slack ID) per task.
 Tasks run in the profile's working directory, like routines.
 Each result starts a new thread in its destination channel.
 The command returns a JSON outcome per task, in input order, after delivery.
 `;
   if (!argv.length || (argv.length === 1 && ["--help", "-h"].includes(argv[0]))) return io.output.write(usage);
   if (argv.length !== 2 || argv[0] !== "--file") throw new Error(usage.trim());
-  const outcomes = await dispatchBatch(await readFile(argv[1], "utf8"));
+  const outcomes = await dispatchBatch(await readDispatchFile(argv[1]));
   io.output.write(`${JSON.stringify(outcomes, null, 2)}\n`);
 }
 
@@ -478,8 +478,8 @@ async function start(io) {
     unwatchStop();
     try {
       stop();
-      try { await stopDispatch?.(); }
-      finally { if (app) await app.shutdown(); }
+      const shutdown = await Promise.allSettled([stopDispatch?.(), app?.shutdown()]);
+      for (const result of shutdown) if (result.status === "rejected") failure ??= result.reason;
       if (server) await server.wait();
     } catch (error) {
       failure ??= error;

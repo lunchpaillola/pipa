@@ -279,8 +279,8 @@ To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTIN
 
 Ask your bot to dispatch the approved tasks and specify where the results should
 go. The agent calls `pipa dispatch --file tasks.json` on the Pipa host, using the
-running local Socket profile. Each task is a standalone prompt and Slack
-channel:
+running local Socket profile. The batch file can be up to 1 MiB. Each task
+is a standalone prompt and Slack channel:
 
 ```json
 [

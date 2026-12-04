@@ -148,7 +148,8 @@ export async function startPipa(options = {}) {
     } catch (error) {
       if (denied) return destinationDenied;
       if (signal.aborted) throw error;
-      return { status: "failed", errorCode: "executor_failed", errorSummary: isDispatch ? "OpenCode execution failed." : "Routine execution failed." };
+      return { status: "failed", errorCode: "executor_failed",
+        errorSummary: isDispatch ? safeError(error) || "OpenCode execution failed." : "Routine execution failed." };
     }
     const outcome = { status: "succeeded", ...(isDispatch ? { sessionId: result.sessionId } : {}) };
     try {
@@ -158,30 +159,42 @@ export async function startPipa(options = {}) {
       if (isDispatch && !result.text?.trim() && !result.slackCard && !files.length) {
         return { ...outcome, status: "failed", errorCode: "no_result", errorSummary: "OpenCode returned no result to deliver." };
       }
-      const message = await postResult(thread, files.length ? { text: result.text || "Files from this OpenCode run." } : result, signal);
-      if (isDispatch) {
-        signal.throwIfAborted();
-        if (!message?.id) throw new Error("Slack did not return a result message.");
-      }
-      const resultThreadTs = threadTs ?? message?.id;
-      if (resultThreadTs && result.sessionId) {
+      const bindResult = async (message) => {
+        const resultThreadTs = threadTs ?? message?.id;
+        if (isDispatch && !resultThreadTs) throw new Error("Slack did not return a result message.");
+        if (!resultThreadTs || (!isDispatch && !result.sessionId)) return;
         const key = slackDestinationId({ channelId, threadTs: resultThreadTs });
         const resultThread = chat.thread(key);
         if (isDispatch) outcome.threadUrl = new URL(`/archives/${channelId}/p${resultThreadTs.replace(".", "")}`, slackAuth.url || "https://app.slack.com").href;
-        await sessionStore.set(key, result.sessionId);
-        await resultThread.subscribe();
+        if (result.sessionId) {
+          await sessionStore.set(key, result.sessionId);
+          await resultThread.subscribe();
+        }
+        return resultThread;
+      };
+      let resultThread;
+      const message = await postResult(thread, files.length ? { text: result.text || "Files from this OpenCode run." } : result, signal,
+        isDispatch ? async (firstMessage) => {
+          resultThread = await bindResult(firstMessage);
+          return resultThread;
+        } : undefined);
+      if (isDispatch) {
+        signal.throwIfAborted();
+        if (!resultThread) throw new Error("Slack did not return a result message.");
         if (files.length) {
           await authorize();
           signal.throwIfAborted();
           // Empty Markdown tells Chat SDK this is a file-only reply.
           await resultThread.post({ markdown: "", files });
         }
+      } else {
+        await bindResult(message);
       }
     } catch (error) {
       if (signal.aborted || error instanceof PipaStoppedError) throw error;
       if (error instanceof RoutineDeniedError) return { ...outcome, ...destinationDenied };
       return { ...outcome, status: "failed", errorCode: "delivery_failed",
-        errorSummary: outcome.threadUrl ? "Slack result posted, but file delivery or thread setup failed."
+        errorSummary: outcome.threadUrl ? "Slack result posted, but delivery or thread setup was incomplete."
           : isDispatch ? "Slack result delivery failed." : "Routine result delivery failed." };
     }
     return outcome;
@@ -337,7 +350,8 @@ export async function startPipa(options = {}) {
           if (!await authorize().catch(() => null)) return;
           const summary = results.map(({ index, threadUrl, status, errorSummary }) => {
             const label = `Task ${index + 1}`;
-            return `${threadUrl ? `<${threadUrl}|${label}>` : label}: ${errorSummary ?? status}`;
+            const detail = (errorSummary ?? status).replace(/[&<>]/gu, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[character]);
+            return `${threadUrl ? `<${threadUrl}|${label}>` : label}: ${detail}`;
           });
           for (const raw of splitSlackMarkdown(summary.join("\n"))) await thread.post({ raw });
         } catch {
@@ -1153,14 +1167,21 @@ export function slackDestinationId({ channelId, threadTs }) {
   return `slack:${channelId}:${threadTs ?? ""}`;
 }
 
-export async function postResult(thread, { text, files = [], slackCard }, signal) {
+export async function postResult(thread, { text, files = [], slackCard }, signal, onFirstMessage) {
   if (signal?.aborted) return;
   if (slackCard && !files.length) {
+    let message;
+    let rejected = false;
     try {
-      return await thread.post(slackCard);
+      message = await thread.post(slackCard);
     } catch (error) {
       // Only retry explicit Slack block rejection, never uncertain delivery.
       if (!["invalid_blocks", "invalid_blocks_format"].includes(error?.data?.error ?? error?.cause?.data?.error)) throw error;
+      rejected = true;
+    }
+    if (!rejected) {
+      await onFirstMessage?.(message);
+      return message;
     }
   }
   if (signal?.aborted) return;
@@ -1173,10 +1194,14 @@ export async function postResult(thread, { text, files = [], slackCard }, signal
   }
   if (!text || signal?.aborted) return;
   let firstMessage;
+  let destination = thread;
   for (const markdown of splitSlackMarkdown(text)) {
     if (signal?.aborted) return;
-    const message = await thread.post({ markdown });
-    firstMessage ??= message;
+    const message = await destination.post({ markdown });
+    if (!firstMessage) {
+      firstMessage = message;
+      if (onFirstMessage) destination = await onFirstMessage(message);
+    }
   }
   return firstMessage;
 }
