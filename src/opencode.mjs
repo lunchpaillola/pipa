@@ -226,7 +226,7 @@ export function createOpenCodeExecutor(options = {}) {
     }
   }
 
-  async function runTurn({ prompt, sessionId, model, defaultModel, workingDirectory, contextEnvironment = {}, attachments = [], signal, onSession, beforeLocationRetry, onInteraction, onPermissionReplied, onPermissionsReconciled, onResponse, onError }) {
+  async function runTurn({ prompt, sessionId, model, defaultModel, workingDirectory, contextEnvironment = {}, attachments = [], signal, onSession, onSubmitted, beforeLocationRetry, onInteraction, onPermissionReplied, onPermissionsReconciled, onResponse, onError }) {
     if (!prompt?.trim()) throw new Error("A prompt is required.");
     if (stopReason) throw stopReason;
     const legacySession = options.connection?.major === 1 || capabilities?.backgroundResponses === false;
@@ -264,7 +264,7 @@ export function createOpenCodeExecutor(options = {}) {
         const text = await adapter.execute({ ...prepared, model: selectedModel, defaultModel: newThreadModel, workingDirectory, controller, prompt, files,
           instructions: turnInstructions(contextEnvironment, artifactDirectory, richReply),
           beforeLocationRetry: (metadata, signal) => abortable(Promise.resolve(beforeLocationRetry?.(metadata, signal)), signal),
-          onInteraction, onPermissionReplied, onPermissionsReconciled,
+          onSubmitted, onInteraction, onPermissionReplied, onPermissionsReconciled,
           ...(capabilities.backgroundResponses && onResponse ? {
             onResponse: async (text, messageId, followSignal) => onResponse(await response(text, selectedSessionId, artifactDirectory, slackTurn, richReply), followSignal),
             onError,

@@ -275,6 +275,22 @@ Wait for readiness, then try the registered model command. The absence of a star
 
 To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTING.md](CONTRIBUTING.md). Never start a second Socket listener with a running installation's credentials.
 
+### Dispatch tasks in parallel from Slack
+
+Mention your bot and send `dispatch:` followed by a JSON list. Give each task a
+Slack channel ID and a standalone prompt. Use actual channel IDs rather than
+`#channel` mentions. For example:
+
+```text
+@Pipa dispatch: [{"channel":"C123","prompt":"Check the release notes"},{"channel":"C456","prompt":"Draft a test checklist"}]
+```
+
+Each destination must be on the profile's channel allowlist. Pipa starts each
+task in a new thread and replies to your request with links and any launch
+failures, without waiting for the results. Reply in a task's thread to continue
+that session, mentioning the bot again if mention-only mode is enabled. Only the
+explicit `dispatch:` command starts a batch; asking about possible tasks does not.
+
 ### Routines
 
 Routines run scheduled work and send results to a channel or existing thread. Replies continue that session. Routines use the profile's directory, tools, permissions, and allowlists.

@@ -2379,6 +2379,74 @@ test("Slack posts the native card and Markdown fallback in the authorized thread
   assert.equal(attempts, 1);
 });
 
+test("explicit Slack dispatch launches independent, continuable threads and reports partial failures before results", async (t) => {
+  const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
+  const posts = [];
+  const uploads = [];
+  const calls = [];
+  const sessions = new Map();
+  const finish = Promise.withResolvers();
+  adapter._client.users.info = async () => ({ ok: true, user: { id: "U1", name: "tester" } });
+  adapter._client.conversations.info = async ({ channel }) => ({ ok: true, channel: { id: channel, is_ext_shared: channel === "C6" } });
+  adapter._client.assistant.threads.setStatus = async () => ({ ok: true });
+  adapter.addReaction = adapter.removeReaction = async () => undefined;
+  adapter.uploadFiles = async (files, channel, threadTs) => {
+    uploads.push({ names: files.map((file) => file.filename), channel, threadTs });
+    return ["FTEST"];
+  };
+  adapter._client.chat.postMessage = async (payload) => {
+    posts.push(payload);
+    if (payload.channel === "C4") throw new Error("not in channel");
+    return { ok: true, ts: `${posts.length + 100}.000001` };
+  };
+  const chat = new Chat({ adapters: { slack: adapter }, state: createMemoryState(), concurrency: "concurrent", userName: "Pipa", logger: "silent" });
+  const app = await startPipa({ chat, checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, value) => { sessions.set(key, value); } },
+    config: { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1", "C2", "C3", "C4", "C6"], allowedSlackUserIds: ["U1"] },
+    executor: { stopAll: () => finish.resolve(), runTurn: async (input) => {
+      calls.push(input);
+      const id = input.sessionId ?? `ses_${input.contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID}`;
+      await input.onSession(id);
+      if (input.prompt === "gamma") await finish.promise;
+      input.signal.throwIfAborted();
+      input.onSubmitted?.();
+      return { sessionId: id, text: input.prompt,
+        ...(input.prompt === "alpha & beta" ? { files: [{ filename: "alpha.txt", data: Buffer.from("alpha") }] } : {}) };
+    } },
+  });
+  t.after(() => app.shutdown());
+  const send = async (text, extra) => {
+    const event = { type: "app_mention", channel: "C1", user: "U1", ts: "10.000001", text: `<@UPIPA> ${text}`, ...extra };
+    const message = await adapter.parseSlackMessage(event, adapter.threadIdForMessageEvent(event));
+    const pending = [];
+    chat.processMessage(adapter, message.threadId, message, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+  };
+  await send("What could I dispatch?", { ts: "9.000001" });
+  await waitFor(() => posts.some((item) => item.thread_ts === "9.000001"));
+  assert.equal(posts.some((item) => !item.thread_ts), false);
+  const command = 'dispatch: [{"channel":"C2","prompt":"alpha &amp; beta"},{"channel":"C3","prompt":"gamma"},{"channel":"C4","prompt":"unpostable"},{"channel":"C5","prompt":"denied"},{"channel":"C6","prompt":"external"}]';
+  await Promise.all([send(command), send(command)]);
+  await waitFor(() => calls.length === 3);
+  const threadTs = calls.find((input) => input.prompt === "gamma").contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS;
+  await send("continue gamma", { channel: "C3", thread_ts: threadTs, ts: "200.000001" });
+  assert.equal(calls.length, 3);
+  assert.equal(posts.some((item) => ["C2", "C3"].includes(item.channel) && item.thread_ts), false);
+  finish.resolve();
+  await waitFor(() => posts.some((item) => item.thread_ts === "10.000001"));
+  const receipt = posts.find((item) => item.thread_ts === "10.000001").text;
+  assert.match(receipt, /archives\/C2\/p\d+\|Task 1>: started/u);
+  assert.match(receipt, /archives\/C3\/p\d+\|Task 2>: started/u);
+  assert.match(receipt, /Task 3: could not open a thread.*Task 4: destination not approved.*Task 5: could not open a thread/su);
+  assert.deepEqual(calls.slice(1, 3).map((input) => input.prompt).sort(), ["alpha & beta", "gamma"]);
+  assert.deepEqual(posts.filter((item) => !item.thread_ts).map((item) => item.channel).sort(), ["C2", "C3", "C4"]);
+  await waitFor(() => posts.some((item) => item.channel === "C3" && item.markdown_text?.includes("continue gamma")));
+  assert.equal(posts.find((item) => item.channel === "C2" && item.thread_ts).markdown_text, "alpha & beta");
+  assert.deepEqual(uploads, [{ names: ["alpha.txt"], channel: "C2", threadTs: calls.find((input) => input.prompt === "alpha & beta").contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS }]);
+  assert.ok(posts.findIndex((item) => item.thread_ts === "10.000001") < posts.findIndex((item) => item.channel === "C2" && item.thread_ts));
+  assert.equal(calls.at(-1).sessionId, "ses_C3");
+});
+
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {
   const adapter = createSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
   const posts = [];

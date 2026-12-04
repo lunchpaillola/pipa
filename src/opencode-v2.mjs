@@ -434,6 +434,7 @@ export function createV2Adapter(options) {
           // This typed prompt rejection precedes admission; transport-uncertain requests are never replayed.
           await client.session.prompt(prompt, { signal });
         }
+        input.onSubmitted?.();
         if (input.onResponse) return { pending: true };
         return await waiter.promise;
       } catch (error) {
