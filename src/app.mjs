@@ -279,7 +279,8 @@ export async function startPipa(options = {}) {
       try {
         let workingDirectory;
         if (task.workingDirectory !== undefined) {
-          if (typeof task.workingDirectory !== "string" || !path.isAbsolute(task.workingDirectory)) {
+          if (typeof task.workingDirectory !== "string" || !path.isAbsolute(task.workingDirectory)
+            || (process.platform === "win32" && path.parse(task.workingDirectory).root.length === 1)) {
             return { index, ...failure("invalid_task", "Provide an absolute working directory.") };
           }
           try { workingDirectory = await canonicalWorkingDirectory(task.workingDirectory); }

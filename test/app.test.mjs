@@ -2533,6 +2533,10 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   assert.equal(sessions.get("slack:C3:200.000001"), "ses_hold");
   const [relative] = await app.dispatch([{ channel: "C3", workingDirectory: ".", prompt: "relative" }]);
   assert.match(relative.errorSummary, /absolute/u);
+  if (process.platform === "win32") {
+    const [driveRelative] = await app.dispatch([{ channel: "C3", workingDirectory: "\\repo", prompt: "current drive" }]);
+    assert.match(driveRelative.errorSummary, /absolute/u);
+  }
   capabilities.backgroundResponses = false;
   const [legacy] = await app.dispatch([{ channel: "C3", workingDirectory: cwd, prompt: "v1 alternate workspace" }]);
   assert.match(legacy.errorSummary, /require OpenCode V2/u);
