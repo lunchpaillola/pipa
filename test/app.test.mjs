@@ -2599,6 +2599,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
   const subscriptions = [];
   const posts = [];
   const calls = [];
+  const files = [{ filename: "report.txt", data: Buffer.from("report") }];
   const chat = {
     onNewMention() {},
     onSubscribedMessage(handler) { handlers.subscribed = handler; },
@@ -2633,7 +2634,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
       async runTurn(input) {
         calls.push(input);
         input.onSession("ses_routine");
-        return { text: calls.length === 1 ? "finished" : "continued", sessionId: "ses_routine" };
+        return { ...(calls.length === 1 ? { text: "finished", files } : { text: "continued" }), sessionId: "ses_routine" };
       },
       async abortTurn() {},
       stopAll() {},
@@ -2675,7 +2676,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
   assert.deepEqual(calls[1].defaultModel, modelB);
   assert.equal(Object.hasOwn(calls[1], "model"), false, "routine replies retain their session model rather than forcing the new default");
   assert.deepEqual(posts, [
-    { id: "slack:C123:", payload: { markdown: "finished" } },
+    { id: "slack:C123:", payload: { markdown: "finished", files } },
     { id: conversationKey, payload: { markdown: "continued" } },
   ]);
   await app.shutdown();

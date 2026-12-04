@@ -98,20 +98,22 @@ export async function startPipa(options = {}) {
   const pendingReactions = new Map();
   const dispatches = new Set();
   const dispatchShutdown = new AbortController();
-  const destinationDenied = (error) => ({ status: "denied", errorCode: "destination_denied", errorSummary: error.message || "Slack destination is not allowed." });
-
-  async function runAndDeliver(task, { authorize, signal, onSession, abort, requesterId = "" }) {
+  async function runAndDeliver(task, { authorize, signal, onSession, abort, requesterId = "", isDispatch = false }) {
+    const destinationDenied = {
+      status: "denied", errorCode: "destination_denied",
+      errorSummary: isDispatch ? "Slack destination is not allowed." : "Routine destination is no longer allowed.",
+    };
     let authorization;
     try {
       authorization = await authorize();
     } catch (error) {
-      if (error instanceof RoutineDeniedError) return destinationDenied(error);
+      if (error instanceof RoutineDeniedError) return destinationDenied;
       throw error;
     }
     const { channelId, threadTs } = task.destination;
     const thread = chat.thread(slackDestinationId(task.destination));
     const model = task.model ?? authorization?.defaultModel;
-    let denial;
+    let denied = false;
     let result;
     try {
       result = await executor.runTurn({
@@ -133,38 +135,39 @@ export async function startPipa(options = {}) {
             try {
               await authorize();
             } catch (error) {
-              if (error instanceof RoutineDeniedError) denial = error;
+              denied = error instanceof RoutineDeniedError;
               await abort(error);
               throw error;
             }
           },
-          loadAllowedUserIds: async () => (await loadCurrentConfig()).allowedSlackUserIds ?? [],
+          loadAllowedUserIds: async () => (await (isDispatch ? loadCurrentConfig() : loadConfig(paths.config))).allowedSlackUserIds ?? [],
         }, interaction),
         onPermissionReplied: interactions.onPermissionReplied,
         onPermissionsReconciled: interactions.onPermissionsReconciled,
       });
     } catch (error) {
-      if (denial || error instanceof RoutineDeniedError) return destinationDenied(denial ?? error);
+      if (denied) return destinationDenied;
       if (signal.aborted) throw error;
-      return { status: "failed", errorCode: "executor_failed", errorSummary: "OpenCode execution failed." };
+      return { status: "failed", errorCode: "executor_failed", errorSummary: isDispatch ? "OpenCode execution failed." : "Routine execution failed." };
     }
-    signal.throwIfAborted();
-    const outcome = { status: "succeeded", sessionId: result.sessionId };
-    const files = result.files ?? [];
-    if (!result.text?.trim() && !result.slackCard && !files.length) {
-      return { ...outcome, status: "failed", errorCode: "no_result", errorSummary: "OpenCode returned no result to deliver." };
-    }
+    const outcome = { status: "succeeded", ...(isDispatch ? { sessionId: result.sessionId } : {}) };
     try {
       await authorize();
       signal.throwIfAborted();
+      const files = isDispatch ? result.files ?? [] : [];
+      if (isDispatch && !result.text?.trim() && !result.slackCard && !files.length) {
+        return { ...outcome, status: "failed", errorCode: "no_result", errorSummary: "OpenCode returned no result to deliver." };
+      }
       const message = await postResult(thread, files.length ? { text: result.text || "Files from this OpenCode run." } : result, signal);
-      signal.throwIfAborted();
-      if (!message?.id) throw new Error("Slack did not return a result message.");
+      if (isDispatch) {
+        signal.throwIfAborted();
+        if (!message?.id) throw new Error("Slack did not return a result message.");
+      }
       const resultThreadTs = threadTs ?? message?.id;
       if (resultThreadTs && result.sessionId) {
         const key = slackDestinationId({ channelId, threadTs: resultThreadTs });
         const resultThread = chat.thread(key);
-        outcome.threadUrl = new URL(`/archives/${channelId}/p${resultThreadTs.replace(".", "")}`, slackAuth.url || "https://app.slack.com").href;
+        if (isDispatch) outcome.threadUrl = new URL(`/archives/${channelId}/p${resultThreadTs.replace(".", "")}`, slackAuth.url || "https://app.slack.com").href;
         await sessionStore.set(key, result.sessionId);
         await resultThread.subscribe();
         if (files.length) {
@@ -176,9 +179,10 @@ export async function startPipa(options = {}) {
       }
     } catch (error) {
       if (signal.aborted || error instanceof PipaStoppedError) throw error;
-      if (error instanceof RoutineDeniedError) return { ...outcome, ...destinationDenied(error) };
+      if (error instanceof RoutineDeniedError) return { ...outcome, ...destinationDenied };
       return { ...outcome, status: "failed", errorCode: "delivery_failed",
-        errorSummary: outcome.threadUrl ? "Slack result posted, but file delivery or thread setup failed." : "Slack result delivery failed." };
+        errorSummary: outcome.threadUrl ? "Slack result posted, but file delivery or thread setup failed."
+          : isDispatch ? "Slack result delivery failed." : "Routine result delivery failed." };
     }
     return outcome;
   }
@@ -269,7 +273,7 @@ export async function startPipa(options = {}) {
         let sessionId;
         const outcome = await runAndDeliver({ prompt: task.prompt, destination }, {
           authorize: authorizeTask,
-          signal, requesterId,
+          signal, requesterId, isDispatch: true,
           onSession: (id) => { sessionId = id; },
           async abort(reason) {
             controller.abort(reason);
