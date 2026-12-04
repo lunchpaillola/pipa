@@ -2437,7 +2437,7 @@ test("explicit Slack dispatch launches independent, continuable threads and repo
   const receipt = posts.find((item) => item.thread_ts === "10.000001").text;
   assert.match(receipt, /archives\/C2\/p\d+\|Task 1>: started/u);
   assert.match(receipt, /archives\/C3\/p\d+\|Task 2>: started/u);
-  assert.match(receipt, /Task 3: could not open a thread.*Task 4: destination not approved.*Task 5: could not open a thread/su);
+  assert.match(receipt, /Task 3: could not open a thread.*Task 4: destination not approved.*Task 5: could not verify the destination channel/su);
   assert.deepEqual(calls.slice(1, 3).map((input) => input.prompt).sort(), ["alpha & beta", "gamma"]);
   assert.deepEqual(posts.filter((item) => !item.thread_ts).map((item) => item.channel).sort(), ["C2", "C3", "C4"]);
   await waitFor(() => posts.some((item) => item.channel === "C3" && item.markdown_text?.includes("continue gamma")));
@@ -2445,6 +2445,54 @@ test("explicit Slack dispatch launches independent, continuable threads and repo
   assert.deepEqual(uploads, [{ names: ["alpha.txt"], channel: "C2", threadTs: calls.find((input) => input.prompt === "alpha & beta").contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS }]);
   assert.ok(posts.findIndex((item) => item.thread_ts === "10.000001") < posts.findIndex((item) => item.channel === "C2" && item.thread_ts));
   assert.equal(calls.at(-1).sessionId, "ses_C3");
+});
+
+test("V2 dispatch keeps early replies behind the receipt and notifies without relaunching if it fails", async (t) => {
+  const receipt = Promise.withResolvers();
+  const posting = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const posts = [];
+  const calls = [];
+  const sessions = new Map();
+  const handlers = {};
+  const task = {
+    id: "slack:C2:100.000001",
+    subscribe: async () => {},
+    post: async (value) => { posts.push(value); },
+  };
+  const origin = {
+    id: "slack:C1:99.000001",
+    adapter: { botUserId: "UPIPA", fetchChannelInfo: async () => ({ channelVisibility: "workspace" }) },
+    post: async () => { posting.resolve(); await receipt.promise; throw new Error("Slack disconnected"); },
+  };
+  const app = await startPipa({
+    chat: { onNewMention: (fn) => { handlers.mention = fn; }, onSubscribedMessage: (fn) => { handlers.reply = fn; },
+      thread: (id) => id === "slack:C2:" ? { post: async () => ({ id: "100.000001" }) } : task,
+      initialize: async () => {}, shutdown: async () => {} },
+    checkSlackToken: async () => ({}),
+    config: { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1", "C2"], allowedSlackUserIds: ["U1"] },
+    sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, id) => { sessions.set(key, id); } },
+    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, runTurn: async (input) => {
+      calls.push(input);
+      await input.onSession("ses_task");
+      input.onSubmitted?.();
+      if (input.onSubmitted) ready.resolve(input.onResponse({ text: "Task result" }));
+      return { sessionId: "ses_task", pending: true };
+    } },
+  });
+  t.after(async () => { receipt.resolve(); await app.shutdown(); });
+  handlers.mention(origin, { author: { userId: "U1" }, text: "dispatch", raw: { text: '<@UPIPA> dispatch: [{"channel":"C2","prompt":"first"}]' } });
+  await posting.promise;
+  handlers.reply(task, { author: { userId: "U1" }, text: "follow-up", raw: { thread_ts: "100.000001", ts: "101.000001" } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls.map((input) => input.prompt), ["first"]);
+  assert.deepEqual(posts, []);
+  receipt.resolve();
+  await ready.promise;
+  await waitFor(() => calls.length === 2);
+  assert.equal(calls[1].sessionId, "ses_task");
+  assert.match(posts[0], /already started.*don't resend/u);
+  assert.deepEqual(posts[1], { markdown: "Task result" });
 });
 
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {

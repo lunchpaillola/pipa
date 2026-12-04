@@ -286,7 +286,10 @@ Slack code block so the editor preserves straight quotes. Use channel IDs rather
 @Pipa dispatch: [{"channel":"C123","prompt":"Check the release notes"},{"channel":"C456","prompt":"Draft a test checklist"}]
 ```
 
-Each destination must be on the profile's channel allowlist. Pipa starts each
+Each destination must be on the profile's channel allowlist. The bot needs
+`channels:read` for public destinations or `groups:read` for private ones, plus
+permission to post there. Pipa skips a task if it can't verify the channel or
+open the thread. Pipa starts each
 task in a new thread and replies to your request with links and any launch
 failures, without waiting for the results. Reply in a task's thread to continue
 that session, mentioning the bot again if mention-only mode is enabled. Only the

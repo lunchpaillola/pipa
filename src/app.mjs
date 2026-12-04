@@ -223,7 +223,7 @@ export async function startPipa(options = {}) {
     };
   }
 
-  async function dispatch(thread, message, input, authorize) {
+  async function dispatch(thread, message, input, authorize, current) {
     let tasks;
     const json = /^(?<fence>`{1,3})\s*([\s\S]*?)\s*\k<fence>$/u.exec(input.trim())?.[2] ?? input;
     try { tasks = JSON.parse(json.replace(/&(amp|lt|gt);/gu, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity])); } catch {}
@@ -232,6 +232,7 @@ export async function startPipa(options = {}) {
       return;
     }
     const receipt = Promise.withResolvers();
+    const targets = new Map();
     try {
       const results = await Promise.all(tasks.map(async (task, index) => {
         const label = `Task ${index + 1}`;
@@ -239,8 +240,7 @@ export async function startPipa(options = {}) {
           || !/^[CG][A-Z0-9]+$/u.test(task.channel) || typeof task.prompt !== "string" || !task.prompt.trim()) {
           return `${label}: invalid channel or prompt.`;
         }
-        const current = await authorize().catch(() => null);
-        if (!current?.allowedSlackChannelIds?.includes(task.channel)) return `${label}: destination not approved.`;
+        if (!current.allowedSlackChannelIds?.includes(task.channel)) return `${label}: destination not approved.`;
         const authorizeTarget = async (signal) => {
           const latest = await authorize(signal);
           if (!latest.allowedSlackChannelIds?.includes(task.channel)) throw new Error("Slack destination is no longer allowed.");
@@ -254,6 +254,10 @@ export async function startPipa(options = {}) {
         let ts;
         try {
           await visibility();
+        } catch {
+          return `${label}: could not verify the destination channel.`;
+        }
+        try {
           await authorizeTarget();
           const posted = await channel.post(`Pipa task ${index + 1}`);
           ts = posted?.id;
@@ -279,7 +283,14 @@ export async function startPipa(options = {}) {
           await receipt.promise;
           return callbacks.onError(error, signal);
         };
-        launching.set(target.id, admitted.promise);
+        // V2 follow-ups replace the delivery callback, so keep intake gated until the receipt settles.
+        launching.set(target.id, receipt.promise);
+        targets.set(target.id, async () => {
+          if (!submitted) return;
+          await visibility();
+          await authorizeTarget();
+          await target.post("This task already started, but I couldn't post its launch confirmation. Continue here; don't resend the batch.");
+        });
         const finished = runner.enqueue(target.id, {
           prepareTurn: async (signal) => ({ prompt: task.prompt, defaultModel: (await authorizeTarget(signal)).defaultModel }),
           workingDirectory: config.workingDirectory,
@@ -295,13 +306,18 @@ export async function startPipa(options = {}) {
         });
         const unconfirmed = () => admitted.resolve(`${link}: launch not confirmed.`);
         void finished.then(unconfirmed, unconfirmed);
-        try { return await admitted.promise; }
-        finally { launching.delete(target.id); }
+        return admitted.promise;
       }));
       if (await authorize().catch(() => null)) {
-        for (const raw of splitSlackMarkdown(results.join("\n"))) await thread.post({ raw });
+        try {
+          for (const raw of splitSlackMarkdown(results.join("\n"))) await thread.post({ raw });
+        } catch (error) {
+          await Promise.allSettled([...targets.values()].map((notice) => notice()));
+          throw error;
+        }
       }
     } finally {
+      for (const id of targets.keys()) launching.delete(id);
       receipt.resolve();
     }
   }
@@ -342,7 +358,8 @@ export async function startPipa(options = {}) {
       const command = /^\s*dispatch:\s*([\s\S]*)$/iu.exec(rawText.slice(botMention.length));
       if (command) {
         const pending = (async () => {
-          if (await authorize().catch(() => null)) await dispatch(thread, message, command[1], authorize);
+          const current = await authorize().catch(() => null);
+          if (current) await dispatch(thread, message, command[1], authorize, current);
         })();
         dispatches.add(pending);
         try { await pending; }
