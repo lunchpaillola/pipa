@@ -342,7 +342,7 @@ pipa restart --status
 
 Anyone allowed by Slack user and channel controls can request a restart. There is no separate approval. **Requested does not mean completed.** Check status; if failed or unconfirmed, inspect the reported phase and running instance before starting another process.
 
-The replacement runs in the background. Use `pipa stop` to request shutdown. A Slack restart posts to the same thread when ready. Pipa never stops an attached OpenCode server. If Pipa does not respond to a stop request, use the terminal or service manager that launched it.
+The replacement runs in the background. Use `pipa stop` to request shutdown. A successful Slack restart swaps 👀 for ✅ on the request message before posting its ready reply in the same thread. Pipa never stops an attached OpenCode server. If Pipa does not respond to a stop request, use the terminal or service manager that launched it.
 
 `pipa start` recovers a confirmed stale instance lock automatically. If Pipa cannot verify ownership (including older locks that only identify a live PID), it leaves the lock alone. Pause automatic launchers and verify that no Pipa instance is running for that profile before moving `pipa.lock` or `pipa.lock.recovering` aside. Do not signal a process just because its PID appears in the lock.
 

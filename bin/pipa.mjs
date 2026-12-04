@@ -43,25 +43,28 @@ async function manifest(argv, io) {
 }
 
 async function restart(argv, io) {
+  const usage = "Usage: pipa restart [--status] [--channel <id> [--thread <ts>] [--message <ts>]]";
   if (argv.length === 1 && ["--help", "-h"].includes(argv[0])) {
-    io.output.write("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]\nRequest a detached restart, or inspect its latest durable outcome.\n");
+    io.output.write(`${usage}\nRequest a detached restart, or inspect its latest durable outcome.\n`);
     return;
   }
   if (argv[0] === "--status") {
-    if (argv.length !== 1) throw new Error("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]");
+    if (argv.length !== 1) throw new Error(usage);
     const status = await restartStatus();
     io.output.write(status ? `${JSON.stringify(status, null, 2)}\n` : "No restart requested.\n");
     return;
   }
   let channelId;
   let threadTs;
+  let messageTs;
   for (let index = 0; index < argv.length; index += 2) {
     if (argv[index] === "--channel" && argv[index + 1]) channelId = argv[index + 1];
     else if (argv[index] === "--thread" && argv[index + 1]) threadTs = argv[index + 1];
-    else throw new Error("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]");
+    else if (argv[index] === "--message" && argv[index + 1]) messageTs = argv[index + 1];
+    else throw new Error(usage);
   }
-  if (threadTs && !channelId) throw new Error("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]");
-  const request = await requestRestart({ destination: channelId ? { channelId, ...(threadTs ? { threadTs } : {}) } : undefined });
+  if ((threadTs || messageTs) && !channelId) throw new Error(usage);
+  const request = await requestRestart({ destination: channelId ? { channelId, threadTs, messageTs } : undefined });
   io.output.write(`Restart requested (${request.id}). Check \`pipa restart --status\` for the outcome.\n`);
 }
 
@@ -449,6 +452,7 @@ async function start(io) {
         await app.postRestartReady({
           channelId: process.env.PIPA_RESTART_CHANNEL_ID,
           ...(process.env.PIPA_RESTART_THREAD_TS ? { threadTs: process.env.PIPA_RESTART_THREAD_TS } : {}),
+          messageTs: process.env.PIPA_RESTART_MESSAGE_TS,
         }).catch(() => process.stderr.write("Pipa could not post restart readiness to Slack.\n"));
       }
     }

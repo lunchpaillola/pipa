@@ -474,7 +474,9 @@ export async function startPipa(options = {}) {
     stop,
     async postRestartReady(destination) {
       assertRoutineDestinationAllowed(destination, config.allowedSlackChannelIds ?? []);
-      return chat.thread(slackDestinationId(destination)).post(`${config.botName} restarted and is ready.`);
+      const thread = chat.thread(slackDestinationId(destination));
+      await finishReaction(thread, { id: destination.messageTs }, "white_check_mark");
+      return thread.post(`${config.botName} restarted and is ready.`);
     },
     async shutdown() {
       options.signal?.removeEventListener("abort", cancelled);
@@ -1164,6 +1166,7 @@ function slackContext(thread, message) {
     PIPA_MESSAGE_CHANNEL: "slack",
     PIPA_CURRENT_SLACK_CHANNEL_ID: channelId,
     PIPA_CURRENT_SLACK_THREAD_TS: threadTs,
+    PIPA_CURRENT_SLACK_MESSAGE_TS: /^\d+\.\d+$/u.test(message.id ?? "") ? message.id : "",
     PIPA_REQUESTER_SLACK_USER_ID: message.author?.userId ?? message.author?.id ?? "",
   };
 }

@@ -363,7 +363,7 @@ for (const sessionId of [null, "ses_existing"]) test(`Slack requests preserve th
   assert.equal(input.prompt, "summarize current\n\nFull links:\nhttps://example.com/current");
   assert.deepEqual(input.contextEnvironment, {
     PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1",
-    PIPA_CURRENT_SLACK_THREAD_TS: "1.000001", PIPA_REQUESTER_SLACK_USER_ID: "U1",
+    PIPA_CURRENT_SLACK_THREAD_TS: "1.000001", PIPA_CURRENT_SLACK_MESSAGE_TS: "4.000001", PIPA_REQUESTER_SLACK_USER_ID: "U1",
   });
   assert.deepEqual(input.attachments, [attachment]);
   assert.equal(input.sessionId, sessionId);
@@ -374,6 +374,7 @@ for (const sessionId of [null, "ses_existing"]) test(`Slack requests preserve th
   assert.equal(reads.length, 0);
   assert.equal(calls[1].prompt, "follow up");
   assert.equal(calls[1].contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS, "1.000001");
+  assert.equal(calls[1].contextEnvironment.PIPA_CURRENT_SLACK_MESSAGE_TS, "5.000001");
 });
 
 async function threadContextApp(t, options = {}) {
@@ -1789,6 +1790,7 @@ test("Slack composition subscribes mentions, restores sessions, and ignores unsu
     PIPA_MESSAGE_CHANNEL: "slack",
     PIPA_CURRENT_SLACK_CHANNEL_ID: "C2",
     PIPA_CURRENT_SLACK_THREAD_TS: "2.0",
+    PIPA_CURRENT_SLACK_MESSAGE_TS: "",
     PIPA_REQUESTER_SLACK_USER_ID: "U3",
   });
   assert.deepEqual(calls.find(({ prompt }) => prompt === "summarize").attachments, [attachment]);
@@ -2048,6 +2050,9 @@ test("cancels an active Slack turn without posting another shutdown notice", asy
 test("restores a restarting thread and continues its session", async () => {
   const firstHandlers = {};
   const posts = [];
+  const restartEvents = [];
+  const requestTs = "2.000001";
+  let reactionError = false;
   const sessions = new Map();
   const sessionStore = {
     keys: () => [...sessions.keys()],
@@ -2082,7 +2087,7 @@ test("restores a restarting thread and continues its session", async () => {
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
 
-  await firstHandlers.mention(thread, { id: "1", text: "@U1 restart", author: { userId: "U1" }, raw: {} });
+  await firstHandlers.mention(thread, { id: requestTs, text: "@U1 restart", author: { userId: "U1" }, raw: {} });
   await waitFor(() => rejectTurn);
   firstApp.stop(new PipaRestartingError());
   await firstApp.shutdown();
@@ -2094,7 +2099,22 @@ test("restores a restarting thread and continues its session", async () => {
     chat: {
       onNewMention() {},
       onSubscribedMessage(handler) { replacementHandlers.subscribed = handler; },
-      thread: () => ({ ...thread, subscribe: async () => restored.push(thread.id) }),
+      thread: (id) => ({
+        ...thread,
+        id,
+        subscribe: async () => restored.push(id),
+        adapter: {
+          async removeReaction(...args) {
+            restartEvents.push(["remove", ...args]);
+            if (reactionError) throw new Error("no_reaction");
+          },
+          async addReaction(...args) {
+            restartEvents.push(["add", ...args]);
+            if (reactionError) throw new Error("already_reacted");
+          },
+        },
+        async post(text) { restartEvents.push(["post", id, text]); },
+      }),
       async initialize() {},
       async shutdown() {},
     },
@@ -2109,14 +2129,25 @@ test("restores a restarting thread and continues its session", async () => {
     sessionStore,
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
+  const destination = { channelId: "C1", threadTs: "1.0", messageTs: requestTs };
+  const readyReply = ["post", thread.id, "Chopper restarted and is ready."];
+  const readyWithReaction = [
+    ["remove", thread.id, requestTs, "eyes"],
+    ["add", thread.id, requestTs, "white_check_mark"],
+    readyReply,
+  ];
+  await replacement.postRestartReady(destination);
   await replacement.postRestartReady({ channelId: "C1", threadTs: "1.0" });
-  await assert.rejects(replacement.postRestartReady({ channelId: "C2", threadTs: "1.0" }), /not allowed/u);
+  reactionError = true;
+  await replacement.postRestartReady(destination);
+  await assert.rejects(replacement.postRestartReady({ ...destination, channelId: "C2" }), /not allowed/u);
+  assert.deepEqual(restartEvents, [...readyWithReaction, readyReply, ...readyWithReaction]);
   await replacementHandlers.subscribed(thread, { id: "2", text: "how are ya feeling", author: { userId: "U1" }, raw: {} });
-  await waitFor(() => posts.length === 2);
+  await waitFor(() => posts.length === 1);
 
   assert.deepEqual(restored, [thread.id]);
   assert.deepEqual(resumed, ["ses_restart"]);
-  assert.deepEqual(posts, ["Chopper restarted and is ready.", { markdown: "Feeling good." }]);
+  assert.deepEqual(posts, [{ markdown: "Feeling good." }]);
   await replacement.shutdown();
 });
 

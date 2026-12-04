@@ -586,7 +586,7 @@ test("uses native sessions, prompt_async, status, messages, context, and file pa
     prompt,
     sessionId: "ses_1",
     workingDirectory: "/work",
-    contextEnvironment: { PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1", PIPA_CURRENT_SLACK_THREAD_TS: "123.456" },
+    contextEnvironment: { PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1", PIPA_CURRENT_SLACK_THREAD_TS: "123.456", PIPA_CURRENT_SLACK_MESSAGE_TS: "124.567" },
     attachments: [attachment],
     model: { providerID: "openai", modelID: "gpt-test" },
   });
@@ -601,7 +601,7 @@ test("uses native sessions, prompt_async, status, messages, context, and file pa
   assert.match(promptBody.system, /PIPA_CURRENT_SLACK_THREAD_TS=123\.456/u);
   assert.match(promptBody.system, /If earlier context is needed, read the Slack thread/u);
   assert.match(promptBody.system, /consult `pipa routine --help`/u);
-  assert.match(promptBody.system, /run `pipa restart --channel C1 --thread 123\.456`/u);
+  assert.match(promptBody.system, /run `pipa restart --channel C1 --thread 123\.456 --message 124\.567`/u);
   assert.match(promptBody.system, /existing messaging authorization is sufficient/u);
   assert.match(promptBody.system, /pipa restart --status/u);
   assert.match(promptBody.system, /do not claim completion from the request alone/u);

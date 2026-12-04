@@ -49,13 +49,17 @@ async function publish(file, value) {
   } finally { await rm(temporary, { force: true }); }
 }
 
+function validRestartDestination(destination) {
+  return typeof destination.channelId === "string" && /^[A-Z][A-Z0-9]+$/u.test(destination.channelId)
+    && (destination.threadTs === undefined || /^\d+\.\d+$/u.test(destination.threadTs))
+    && (destination.messageTs === undefined || /^\d+\.\d+$/u.test(destination.messageTs));
+}
+
 function validRequest(request, identity) {
   return request && validId(request.id) && request.id === request.generation
     && same(request, identity) && Number.isFinite(request.createdAt)
     && request.expiresAt === request.createdAt + ACCEPT_MS
-    && (!request.destination || (typeof request.destination.channelId === "string"
-      && /^[A-Z][A-Z0-9]+$/u.test(request.destination.channelId)
-      && (request.destination.threadTs === undefined || /^\d+\.\d+$/u.test(request.destination.threadTs))));
+    && (!request.destination || validRestartDestination(request.destination));
 }
 
 // Generation is identity, not a grant: local execution keeps the existing local-user authority.
@@ -64,8 +68,7 @@ export async function requestRestart({ home, now = Date.now, destination } = {})
   const identity = await readInstanceLock(pipaPaths(home).lock);
   if (!verifyInstanceOwner(identity)) throw new Error("Pipa is not running. Run `pipa start` to recover a stale lock.");
   const createdAt = now();
-  if (destination && (!/^[A-Z][A-Z0-9]+$/u.test(destination.channelId ?? "")
-    || (destination.threadTs !== undefined && !/^\d+\.\d+$/u.test(destination.threadTs)))) {
+  if (destination && !validRestartDestination(destination)) {
     throw new Error("Invalid restart destination.");
   }
   const request = { ...identity, id: identity.generation, createdAt, expiresAt: createdAt + ACCEPT_MS, ...(destination ? { destination } : {}) };
@@ -168,6 +171,7 @@ function spawnOptions(home, environment) {
   delete env.PIPA_RESTART_ID;
   delete env.PIPA_RESTART_CHANNEL_ID;
   delete env.PIPA_RESTART_THREAD_TS;
+  delete env.PIPA_RESTART_MESSAGE_TS;
   return { detached: true, shell: false, stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: { ...env, PIPA_HOME: home }, windowsHide: true };
 }
@@ -262,6 +266,7 @@ export async function runRestartWorker({ home, id, peer = process, spawn: spawnI
     if (request.destination) {
       options.env.PIPA_RESTART_CHANNEL_ID = request.destination.channelId;
       options.env.PIPA_RESTART_THREAD_TS = request.destination.threadTs ?? "";
+      options.env.PIPA_RESTART_MESSAGE_TS = request.destination.messageTs ?? "";
     }
     child = spawnImpl(process.execPath, [CLI, "start"], options);
     const ready = await receive(child, "ready", id, timing.readyMs);
