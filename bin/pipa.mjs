@@ -14,6 +14,7 @@ import { initializePipa, startPipa } from "../src/app.mjs";
 import { PipaRestartingError, startOpenCodeServer } from "../src/opencode.mjs";
 import { createRoutine, deleteRoutine, editRoutine, loadRoutineState, requestRoutineRun } from "../src/routines.mjs";
 import { requestRestart, restartStatus, startRestartWatcher, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
+import { dispatchBatch, startDispatchEndpoint } from "../src/dispatch.mjs";
 
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 
@@ -28,10 +29,24 @@ async function main(argv = process.argv.slice(2), io = { input: stdin, output: s
   if (command === "stop") return stop(io);
   if (command === "restart") return restart(argv.slice(1), io);
   if (command === "routine") return routine(argv.slice(1), io);
+  if (command === "dispatch") return dispatch(argv.slice(1), io);
   if (command === "manifest") return manifest(argv.slice(1), io);
-  const usage = "Usage: pipa init | pipa start | pipa stop | pipa restart [--status] | pipa routine | pipa manifest | pipa --version";
+  const usage = "Usage: pipa init | pipa start | pipa stop | pipa restart [--status] | pipa routine | pipa dispatch | pipa manifest | pipa --version";
   if (command === "--help" || command === "-h") return io.output.write(`${usage}\n`);
   throw new Error(usage);
+}
+
+async function dispatch(argv, io) {
+  const usage = `Usage: pipa dispatch --file <tasks.json>
+Run an approved batch in parallel on the running local Pipa Socket profile.
+Provide a JSON array of tasks, each with prompt and channel (Slack ID), plus
+optional absolute workingDirectory (defaults to the profile directory) and threadTs.
+The command returns a JSON outcome per task, in input order, after delivery.
+`;
+  if (!argv.length || (argv.length === 1 && ["--help", "-h"].includes(argv[0]))) return io.output.write(usage);
+  if (argv.length !== 2 || argv[0] !== "--file") throw new Error(usage.trim());
+  const outcomes = await dispatchBatch(await readFile(argv[1], "utf8"));
+  io.output.write(`${JSON.stringify(outcomes, null, 2)}\n`);
 }
 
 async function manifest(argv, io) {
@@ -396,6 +411,7 @@ async function start(io) {
   const signal = Promise.withResolvers();
   const startup = new AbortController();
   let app;
+  let stopDispatch;
   let server;
   let watcher;
   let failure;
@@ -429,6 +445,7 @@ async function start(io) {
     } else {
       io.output.write("Waiting for OpenCode... Ctrl+C to stop.\n");
       app = await startPipa({ config, signal: startup.signal });
+      stopDispatch = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation);
       io.output.write(app.server.owned
         ? `Pipa started a private OpenCode server at ${app.server.baseUrl}.\n`
         : `Pipa is using the configured OpenCode server at ${app.server.baseUrl}.\n`);
@@ -460,7 +477,8 @@ async function start(io) {
     unwatchStop();
     try {
       stop();
-      if (app) await app.shutdown();
+      try { await stopDispatch?.(); }
+      finally { if (app) await app.shutdown(); }
       if (server) await server.wait();
     } catch (error) {
       failure ??= error;

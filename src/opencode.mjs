@@ -145,7 +145,6 @@ export function createOpenCodeExecutor(options = {}) {
   const pollIntervalMs = options.pollIntervalMs ?? 1_000;
   const useDataUrls = !isLoopbackUrl(baseUrl);
   const remove = options.rm ?? rm;
-  const artifactRoot = options.artifactRoot;
   const active = new Set();
   const activeSessions = new Map();
   let adapter;
@@ -173,6 +172,7 @@ export function createOpenCodeExecutor(options = {}) {
   }
 
   async function prepareArtifacts(sessionId, workingDirectory, persistent = false) {
+    const artifactRoot = typeof options.artifactRoot === "function" ? options.artifactRoot(workingDirectory) : options.artifactRoot;
     if (useDataUrls || !artifactRoot) return;
     try {
       await mkdir(artifactRoot, { recursive: true, mode: 0o700 });
@@ -226,7 +226,7 @@ export function createOpenCodeExecutor(options = {}) {
     }
   }
 
-  async function runTurn({ prompt, sessionId, model, defaultModel, workingDirectory, contextEnvironment = {}, attachments = [], signal, onSession, onSubmitted, beforeLocationRetry, onInteraction, onPermissionReplied, onPermissionsReconciled, onResponse, onError }) {
+  async function runTurn({ prompt, sessionId, model, defaultModel, workingDirectory, contextEnvironment = {}, attachments = [], signal, onSession, beforeLocationRetry, onInteraction, onPermissionReplied, onPermissionsReconciled, onResponse, onError }) {
     if (!prompt?.trim()) throw new Error("A prompt is required.");
     if (stopReason) throw stopReason;
     const legacySession = options.connection?.major === 1 || capabilities?.backgroundResponses === false;
@@ -264,7 +264,7 @@ export function createOpenCodeExecutor(options = {}) {
         const text = await adapter.execute({ ...prepared, model: selectedModel, defaultModel: newThreadModel, workingDirectory, controller, prompt, files,
           instructions: turnInstructions(contextEnvironment, artifactDirectory, richReply),
           beforeLocationRetry: (metadata, signal) => abortable(Promise.resolve(beforeLocationRetry?.(metadata, signal)), signal),
-          onSubmitted, onInteraction, onPermissionReplied, onPermissionsReconciled,
+          onInteraction, onPermissionReplied, onPermissionsReconciled,
           ...(capabilities.backgroundResponses && onResponse ? {
             onResponse: async (text, messageId, followSignal) => onResponse(await response(text, selectedSessionId, artifactDirectory, slackTurn, richReply), followSignal),
             onError,
@@ -499,6 +499,7 @@ async function stageAttachments(attachments, temporaryDirectory, useDataUrls, si
 function turnInstructions(contextEnvironment, artifactDirectory, richReply) {
   const context = Object.entries(contextEnvironment).filter(([, value]) => value !== undefined && value !== null && String(value));
   const instructions = ["For scheduling requests, consult `pipa routine --help`, convert timezone wording to an IANA timezone, preview first, show the normalized details, and create only after user confirmation."];
+  instructions.push("When asked to dispatch an approved batch, consult `pipa dispatch --help` and run it on the Pipa host using its local profile. Supply a prompt, working directory, and approved Slack destination per task. Keep long batches running in the background; if the connection drops, verify what ran before retrying. Do not relay dispatch commands through Slack.");
   const restartCommand = contextEnvironment.PIPA_MESSAGE_CHANNEL === "slack" && contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID
     ? `pipa restart --channel ${contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID}${contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS ? ` --thread ${contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS}` : ""}`
     : "pipa restart";

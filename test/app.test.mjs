@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,7 +12,8 @@ import { checkSlackAppToken, checkSlackToken, createConversationRunner, createPe
 import { PipaRestartingError, PipaStoppedError, startSocketOpenCodeServer } from "../src/opencode.mjs";
 import { createRuntimeFixture } from "./helpers/runtime-fixture.mjs";
 import { createRoutineScheduler, normalizeRoutine } from "../src/routines.mjs";
-import { createManifest, createSessionStore, pipaPaths, writePrivateJson } from "../src/state.mjs";
+import { acquireInstanceLock, createManifest, createSessionStore, pipaPaths, writePrivateJson } from "../src/state.mjs";
+import { dispatchBatch, startDispatchEndpoint } from "../src/dispatch.mjs";
 
 const startPipa = (options) => startPipaRuntime({ routinesEnabled: false, ...(options.config && !options.paths ? { loadCurrentConfig: async () => options.config } : {}), ...options });
 const slackBotScopes = ["commands", "files:read", "app_mentions:read", "assistant:write", "channels:history", "channels:read", "chat:write", "groups:history", "groups:read", "reactions:write", "users:read", "files:write"];
@@ -1335,7 +1336,7 @@ test("starts and health-checks OpenCode before Slack, then stops only the owned 
     },
     createExecutor: ({ artifactRoot, baseUrl, onFatal, connection }) => {
       events.push(`executor:${baseUrl}`);
-      assert.equal(artifactRoot, path.join("/work", ".pipa", "artifacts"));
+      assert.equal(artifactRoot("/work"), path.join("/work", ".pipa", "artifacts"));
       assert.equal(onFatal, undefined, "Request failures must not stop the server");
       assert.equal(connection, server.connection);
       return { runTurn: async () => undefined, stopAll: () => events.push("executor:stop") };
@@ -2379,7 +2380,7 @@ test("Slack posts the native card and Markdown fallback in the authorized thread
   assert.equal(attempts, 1);
 });
 
-test("explicit Slack dispatch launches independent, continuable threads and reports partial failures before results", async (t) => {
+test("Slack dispatch runs independent tasks and uses the result as the continuable thread", async (t) => {
   const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
   const posts = [];
   const uploads = [];
@@ -2409,7 +2410,6 @@ test("explicit Slack dispatch launches independent, continuable threads and repo
       await input.onSession(id);
       if (input.prompt === "gamma") await finish.promise;
       input.signal.throwIfAborted();
-      input.onSubmitted?.();
       return { sessionId: id, text: input.prompt,
         ...(input.prompt === "alpha & beta" ? { files: [{ filename: "alpha.txt", data: Buffer.from("alpha") }] } : {}) };
     } },
@@ -2426,73 +2426,117 @@ test("explicit Slack dispatch launches independent, continuable threads and repo
   await waitFor(() => posts.some((item) => item.thread_ts === "9.000001"));
   assert.equal(posts.some((item) => !item.thread_ts), false);
   const command = 'dispatch: ```\n[{"channel":"C2","prompt":"alpha &amp; beta"},{"channel":"C3","prompt":"gamma"},{"channel":"C4","prompt":"unpostable"},{"channel":"C5","prompt":"denied"},{"channel":"C6","prompt":"external"}]\n```';
-  await Promise.all([send(command), send(command)]);
-  await waitFor(() => calls.length === 3);
-  const threadTs = calls.find((input) => input.prompt === "gamma").contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS;
-  await send("continue gamma", { channel: "C3", thread_ts: threadTs, ts: "200.000001" });
-  assert.equal(calls.length, 3);
-  assert.equal(posts.some((item) => ["C2", "C3"].includes(item.channel) && item.thread_ts), false);
+  const submitted = Promise.all([send(command), send(command)]);
+  await waitFor(() => calls.length === 4);
+  await waitFor(() => posts.some((item) => item.channel === "C2" && item.markdown_text === "alpha & beta"));
+  assert.equal(posts.some((item) => item.channel === "C3"), false);
   finish.resolve();
+  await submitted;
   await waitFor(() => posts.some((item) => item.thread_ts === "10.000001"));
+  const threadTs = [...sessions.keys()].find((key) => key.startsWith("slack:C3:"))?.split(":").at(-1);
+  assert.ok(threadTs);
+  await send("continue gamma", { channel: "C3", thread_ts: threadTs, ts: "200.000001" });
   const receipt = posts.find((item) => item.thread_ts === "10.000001").text;
-  assert.match(receipt, /archives\/C2\/p\d+\|Task 1>: started/u);
-  assert.match(receipt, /archives\/C3\/p\d+\|Task 2>: started/u);
-  assert.match(receipt, /Task 3: could not open a thread.*Task 4: destination not approved.*Task 5: could not verify the destination channel/su);
-  assert.deepEqual(calls.slice(1, 3).map((input) => input.prompt).sort(), ["alpha & beta", "gamma"]);
+  assert.match(receipt, /archives\/C2\/p\d+\|Task 1>: succeeded/u);
+  assert.match(receipt, /archives\/C3\/p\d+\|Task 2>: succeeded/u);
+  assert.match(receipt, /Task 3:.*delivery.*Task 4:.*allowed.*Task 5:.*verify/su);
+  assert.deepEqual(calls.slice(1, 4).map((input) => input.prompt).sort(), ["alpha & beta", "gamma", "unpostable"]);
   assert.deepEqual(posts.filter((item) => !item.thread_ts).map((item) => item.channel).sort(), ["C2", "C3", "C4"]);
   await waitFor(() => posts.some((item) => item.channel === "C3" && item.markdown_text?.includes("continue gamma")));
-  assert.equal(posts.find((item) => item.channel === "C2" && item.thread_ts).markdown_text, "alpha & beta");
-  assert.deepEqual(uploads, [{ names: ["alpha.txt"], channel: "C2", threadTs: calls.find((input) => input.prompt === "alpha & beta").contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS }]);
-  assert.ok(posts.findIndex((item) => item.thread_ts === "10.000001") < posts.findIndex((item) => item.channel === "C2" && item.thread_ts));
+  const alphaResult = [...sessions.keys()].find((key) => key.startsWith("slack:C2:"));
+  assert.deepEqual(uploads, [{ names: ["alpha.txt"], channel: "C2", threadTs: alphaResult.split(":").at(-1) }]);
   assert.equal(calls.at(-1).sessionId, "ses_C3");
 });
 
-test("V2 dispatch keeps early replies behind the receipt and notifies without relaunching if it fails", async (t) => {
-  const receipt = Promise.withResolvers();
-  const posting = Promise.withResolvers();
-  const ready = Promise.withResolvers();
+test("local dispatch uses the routine destination policy and reports delivery failure without rerunning", async (t) => {
   const posts = [];
   const calls = [];
   const sessions = new Map();
-  const handlers = {};
-  const task = {
-    id: "slack:C2:100.000001",
-    subscribe: async () => {},
-    post: async (value) => { posts.push(value); },
-  };
-  const origin = {
-    id: "slack:C1:99.000001",
-    adapter: { botUserId: "UPIPA", fetchChannelInfo: async () => ({ channelVisibility: "workspace" }) },
-    post: async () => { posting.resolve(); await receipt.promise; throw new Error("Slack disconnected"); },
-  };
+  const held = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const capabilities = { backgroundResponses: true };
+  const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: [] };
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "pipa-dispatch-"));
+  const paths = pipaPaths(cwd);
+  let now = "2026-08-29T12:00:00.000Z";
+  let scheduler;
+  await writePrivateJson(paths.routines, { version: 1, routines: [normalizeRoutine({
+    id: "overlap", prompt: "scheduled overlap", timezone: "UTC",
+    destination: { channelId: "C3", threadTs: "200.000001" },
+    schedule: { type: "once", at: "2026-08-29T13:00:00Z" },
+  }, now)] });
+  t.after(() => rm(cwd, { recursive: true, force: true }));
   const app = await startPipa({
-    chat: { onNewMention: (fn) => { handlers.mention = fn; }, onSubscribedMessage: (fn) => { handlers.reply = fn; },
-      thread: (id) => id === "slack:C2:" ? { post: async () => ({ id: "100.000001" }) } : task,
+    chat: { onNewMention() {}, onSubscribedMessage() {},
+      getAdapter: () => ({ fetchChannelInfo: async () => ({ channelVisibility: "workspace" }) }),
+      thread: (id) => ({ subscribe: async () => {}, post: async (value) => {
+        if (id === "slack:C2:") throw new Error("Slack disconnected");
+        posts.push([id, value]);
+        return { id: "101.000001" };
+      } }),
       initialize: async () => {}, shutdown: async () => {} },
     checkSlackToken: async () => ({}),
-    config: { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1", "C2"], allowedSlackUserIds: ["U1"] },
+    config,
+    paths,
+    loadCurrentConfig: async () => config,
+    routinesEnabled: true,
+    routineNow: () => now,
+    createRoutineScheduler: (options) => (scheduler = createRoutineScheduler(options)),
     sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, id) => { sessions.set(key, id); } },
-    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, runTurn: async (input) => {
+    executor: { capabilities, stopAll: () => finish.resolve(), runTurn: async (input) => {
       calls.push(input);
-      await input.onSession("ses_task");
-      input.onSubmitted?.();
-      if (input.onSubmitted) ready.resolve(input.onResponse({ text: "Task result" }));
-      return { sessionId: "ses_task", pending: true };
+      const sessionId = `ses_${input.prompt}`;
+      await input.onSession(sessionId);
+      if (input.prompt === "revoked") config.allowedSlackChannelIds = ["C3"];
+      if (input.prompt === "hold") { held.resolve(); await finish.promise; }
+      return { sessionId, text: input.prompt === "empty" ? "" : input.prompt };
     } },
   });
-  t.after(async () => { receipt.resolve(); await app.shutdown(); });
-  handlers.mention(origin, { author: { userId: "U1" }, text: "dispatch", raw: { text: '<@UPIPA> dispatch: [{"channel":"C2","prompt":"first"}]' } });
-  await posting.promise;
-  handlers.reply(task, { author: { userId: "U1" }, text: "follow-up", raw: { thread_ts: "100.000001", ts: "101.000001" } });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map((input) => input.prompt), ["first"]);
-  assert.deepEqual(posts, []);
-  receipt.resolve();
-  await ready.promise;
-  await waitFor(() => calls.length === 2);
-  assert.equal(calls[1].sessionId, "ses_task");
-  assert.match(posts[0], /already started.*don't resend/u);
-  assert.deepEqual(posts[1], { markdown: "Task result" });
+  t.after(() => app.shutdown());
+  const releaseLock = await acquireInstanceLock(paths.lock);
+  const stopEndpoint = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, paths);
+  t.after(async () => { await stopEndpoint(); await releaseLock(); });
+  const { port } = JSON.parse(await readFile(path.join(paths.directory, "dispatch.json"), "utf8"));
+  const unauthorized = await fetch(`http://127.0.0.1:${port}`, { method: "POST", body: '[{"channel":"C3","prompt":"outside"}]' });
+  assert.equal(unauthorized.status, 404);
+  const outcomes = await dispatchBatch(JSON.stringify([
+    { channel: "C2", prompt: "undelivered" },
+    { channel: "C3", prompt: "delivered", threadTs: "100.000001", workingDirectory: cwd },
+  ]), paths);
+  assert.deepEqual(outcomes.map(({ status, errorCode }) => [status, errorCode]), [["failed", "delivery_failed"], ["succeeded", undefined]]);
+  assert.deepEqual(calls.map(({ prompt }) => prompt).sort(), ["delivered", "undelivered"]);
+  assert.equal(calls.find(({ prompt }) => prompt === "delivered").workingDirectory, await realpath(cwd));
+  assert.deepEqual(posts, [["slack:C3:100.000001", { markdown: "delivered" }]]);
+  assert.equal(sessions.get("slack:C3:100.000001"), "ses_delivered");
+  const [revoked] = await app.dispatch([{ channel: "C2", prompt: "revoked" }]);
+  assert.equal(revoked.errorCode, "destination_denied");
+  assert.equal(revoked.sessionId, "ses_revoked");
+  const [denied] = await app.dispatch([{ channel: "C2", prompt: "denied" }]);
+  assert.equal(denied.errorCode, "destination_denied");
+  assert.deepEqual(calls.slice(2).map(({ prompt }) => prompt), ["revoked"]);
+
+  const destination = { channel: "C3", threadTs: "200.000001" };
+  const first = app.dispatch([{ ...destination, prompt: "hold" }]);
+  await held.promise;
+  const [busy] = await app.dispatch([{ ...destination, prompt: "do not start" }]);
+  now = "2026-08-29T13:00:00.000Z";
+  await scheduler.tick();
+  await scheduler.drain();
+  const { routines: [overlap] } = JSON.parse(await readFile(paths.routines, "utf8"));
+  assert.equal(overlap.lastRun.errorCode, "destination_busy");
+  finish.resolve();
+  assert.equal(busy.errorCode, "destination_busy");
+  assert.equal((await first)[0].status, "succeeded");
+
+  const [empty] = await app.dispatch([{ ...destination, prompt: "empty" }]);
+  assert.equal(empty.errorCode, "no_result");
+  assert.equal(sessions.get("slack:C3:200.000001"), "ses_hold");
+  const [relative] = await app.dispatch([{ channel: "C3", workingDirectory: ".", prompt: "relative" }]);
+  assert.match(relative.errorSummary, /absolute/u);
+  capabilities.backgroundResponses = false;
+  const [legacy] = await app.dispatch([{ channel: "C3", workingDirectory: cwd, prompt: "v1 alternate workspace" }]);
+  assert.match(legacy.errorSummary, /require OpenCode V2/u);
+  assert.deepEqual(calls.slice(3).map(({ prompt }) => prompt), ["hold", "empty"]);
 });
 
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {

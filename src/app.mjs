@@ -75,7 +75,7 @@ export async function startPipa(options = {}) {
   try {
     options.signal?.throwIfAborted();
     executor = options.executor ?? (options.createExecutor ?? createOpenCodeExecutor)({
-      artifactRoot: path.join(config.workingDirectory, ".pipa", "artifacts"),
+      artifactRoot: (directory) => path.join(directory, ".pipa", "artifacts"),
       baseUrl: server.baseUrl,
       connection: server.connection,
     });
@@ -97,7 +97,110 @@ export async function startPipa(options = {}) {
   const interactions = createPendingInteractions(config.allowedSlackUserIds);
   const pendingReactions = new Map();
   const dispatches = new Set();
-  const launching = new Map();
+  const activeResultThreads = new Set();
+  const dispatchShutdown = new AbortController();
+  const destinationDenied = (error) => ({ status: "denied", errorCode: "destination_denied", errorSummary: error.message || "Slack destination is not allowed." });
+
+  async function runAndDeliver(task, options) {
+    const key = task.destination.threadTs && slackDestinationId(task.destination);
+    if (!key) return executeAndDeliver(task, options);
+    if (activeResultThreads.has(key)) {
+      return { status: "failed", errorCode: "destination_busy", errorSummary: "Another run is using this Slack thread." };
+    }
+    activeResultThreads.add(key);
+    try { return await executeAndDeliver(task, options); }
+    finally { activeResultThreads.delete(key); }
+  }
+
+  async function executeAndDeliver(task, { authorize, signal, onSession, abort, requesterId = "" }) {
+    try {
+      await authorize();
+    } catch (error) {
+      if (error instanceof RoutineDeniedError) return destinationDenied(error);
+      throw error;
+    }
+    const { channelId, threadTs } = task.destination;
+    const thread = chat.thread(slackDestinationId(task.destination));
+    let denial;
+    let result;
+    try {
+      result = await executor.runTurn({
+        prompt: task.prompt,
+        ...(task.model ? { model: task.model } : {}),
+        sessionId: null,
+        workingDirectory: task.workingDirectory ?? config.workingDirectory,
+        contextEnvironment: {
+          PIPA_MESSAGE_CHANNEL: "slack",
+          PIPA_CURRENT_SLACK_CHANNEL_ID: channelId,
+          PIPA_CURRENT_SLACK_THREAD_TS: threadTs ?? "",
+          PIPA_REQUESTER_SLACK_USER_ID: requesterId,
+        },
+        signal,
+        onSession,
+        onInteraction: (interaction) => interactions.onInteraction({
+          thread,
+          authorize: async () => {
+            try {
+              await authorize();
+            } catch (error) {
+              if (error instanceof RoutineDeniedError) denial = error;
+              await abort(error);
+              throw error;
+            }
+          },
+          loadAllowedUserIds: async () => (await loadCurrentConfig()).allowedSlackUserIds ?? [],
+        }, interaction),
+        onPermissionReplied: interactions.onPermissionReplied,
+        onPermissionsReconciled: interactions.onPermissionsReconciled,
+      });
+    } catch (error) {
+      if (denial || error instanceof RoutineDeniedError) return destinationDenied(denial ?? error);
+      if (signal.aborted) throw error;
+      return { status: "failed", errorCode: "executor_failed", errorSummary: "OpenCode execution failed." };
+    }
+    signal.throwIfAborted();
+    const outcome = { status: "succeeded", sessionId: result.sessionId };
+    const files = result.files ?? [];
+    if (!result.text?.trim() && !result.slackCard && !files.length) {
+      return { ...outcome, status: "failed", errorCode: "no_result", errorSummary: "OpenCode returned no result to deliver." };
+    }
+    try {
+      await authorize();
+      signal.throwIfAborted();
+      const message = await postResult(thread, files.length ? { text: result.text || "Files from this OpenCode run." } : result, signal);
+      signal.throwIfAborted();
+      if (!message?.id) throw new Error("Slack did not return a result message.");
+      const resultThreadTs = threadTs ?? message?.id;
+      if (resultThreadTs && result.sessionId) {
+        const key = slackDestinationId({ channelId, threadTs: resultThreadTs });
+        const resultThread = chat.thread(key);
+        outcome.threadUrl = new URL(`/archives/${channelId}/p${resultThreadTs.replace(".", "")}`, slackAuth.url || "https://app.slack.com").href;
+        await sessionStore.set(key, result.sessionId);
+        await resultThread.subscribe();
+        if (files.length) {
+          await authorize();
+          signal.throwIfAborted();
+          // Empty Markdown tells Chat SDK this is a file-only reply.
+          await resultThread.post({ markdown: "", files });
+        }
+      }
+    } catch (error) {
+      if (signal.aborted || error instanceof PipaStoppedError) throw error;
+      if (error instanceof RoutineDeniedError) return { ...outcome, ...destinationDenied(error) };
+      return { ...outcome, status: "failed", errorCode: "delivery_failed",
+        errorSummary: outcome.threadUrl ? "Slack result posted, but file delivery or thread setup failed." : "Slack result delivery failed." };
+    }
+    return outcome;
+  }
+
+  function authorizeDestination(destination, current) {
+    try {
+      return assertRoutineDestinationAllowed(destination, current.allowedSlackChannelIds ?? []);
+    } catch {
+      throw new RoutineDeniedError();
+    }
+  }
+
   const routinesEnabled = options.routinesEnabled !== false;
   const routineScheduler = routinesEnabled ? (options.createRoutineScheduler ?? createRoutineScheduler)({
     paths,
@@ -107,80 +210,11 @@ export async function startPipa(options = {}) {
     now: options.routineNow,
     abortTurn: executor.abortTurn,
     onError: () => process.stderr.write("Pipa routine reconciliation failed.\n"),
-    execute: async (snapshot, { signal, onSession, abort }) => {
-      const authorize = async () => {
-        const current = (await loadRoutineState(paths.routines)).routines.find((routine) => routine.id === snapshot.id);
-        if (!current || (snapshot.status === "active" && current.status !== "active")) throw new PipaStoppedError();
-        const latestConfig = await loadConfig(paths.config);
-        try {
-          assertRoutineDestinationAllowed(snapshot.destination, latestConfig.allowedSlackChannelIds ?? []);
-        } catch {
-          throw new RoutineDeniedError();
-        }
-      };
-      let denied = false;
-      try {
-        await authorize();
-      } catch (error) {
-        if (error instanceof PipaStoppedError) throw error;
-        if (error instanceof RoutineDeniedError) return { status: "denied", errorCode: "destination_denied", errorSummary: "Routine destination is no longer allowed." };
-        throw error;
-      }
-      const thread = chat.thread(slackDestinationId(snapshot.destination));
-      const authorizeInteraction = async () => {
-        try {
-          return await authorize();
-        } catch (error) {
-          denied = error instanceof RoutineDeniedError;
-          await abort(error);
-          throw error;
-        }
-      };
-      let result;
-      try {
-        result = await executor.runTurn({
-          prompt: snapshot.prompt,
-          ...(snapshot.model ? { model: snapshot.model } : {}),
-          sessionId: null,
-          workingDirectory: config.workingDirectory,
-          contextEnvironment: {
-            PIPA_MESSAGE_CHANNEL: "slack",
-            PIPA_CURRENT_SLACK_CHANNEL_ID: snapshot.destination.channelId,
-            PIPA_CURRENT_SLACK_THREAD_TS: snapshot.destination.threadTs ?? "",
-            PIPA_REQUESTER_SLACK_USER_ID: "",
-          },
-          signal,
-          onSession,
-          onInteraction: (interaction) => interactions.onInteraction({
-            thread,
-            authorize: authorizeInteraction,
-            loadAllowedUserIds: async () => (await loadConfig(paths.config)).allowedSlackUserIds ?? [],
-          }, interaction),
-          onPermissionReplied: interactions.onPermissionReplied,
-          onPermissionsReconciled: interactions.onPermissionsReconciled,
-        });
-      } catch (error) {
-        if (denied) return { status: "denied", errorCode: "destination_denied", errorSummary: "Routine destination is no longer allowed." };
-        if (signal.aborted) throw error;
-        return { status: "failed", errorCode: "executor_failed", errorSummary: "Routine execution failed." };
-      }
-      try {
-        await authorize();
-        if (signal.aborted) throw signal.reason;
-        const message = await postResult(thread, result, signal);
-        const threadTs = snapshot.destination.threadTs ?? message?.id;
-        if (threadTs && result.sessionId) {
-          const conversationKey = slackDestinationId({ channelId: snapshot.destination.channelId, threadTs });
-          await sessionStore.set(conversationKey, result.sessionId);
-          await chat.thread(conversationKey).subscribe();
-        }
-      } catch (error) {
-        if (signal.aborted || error instanceof PipaStoppedError) throw error;
-        if (error instanceof RoutineDeniedError) return { status: "denied", errorCode: "destination_denied", errorSummary: "Routine destination is no longer allowed." };
-        return { status: "failed", errorCode: "delivery_failed", errorSummary: "Routine result delivery failed." };
-      }
-      return { status: "succeeded" };
-    },
+    execute: (snapshot, run) => runAndDeliver(snapshot, { ...run, authorize: async () => {
+      const current = (await loadRoutineState(paths.routines)).routines.find((routine) => routine.id === snapshot.id);
+      if (!current || (snapshot.status === "active" && current.status !== "active")) throw new PipaStoppedError();
+      authorizeDestination(snapshot.destination, await loadConfig(paths.config));
+    } }),
   }) : null;
   const modelPicker = createModelPicker({ chat, botName: config.botName, commands, loadConfig: loadCurrentConfig,
     listModels: async (signal) => {
@@ -223,103 +257,64 @@ export async function startPipa(options = {}) {
     };
   }
 
-  async function dispatch(thread, message, input, authorize, current) {
-    let tasks;
-    const json = /^(?<fence>`{1,3})\s*([\s\S]*?)\s*\k<fence>$/u.exec(input.trim())?.[2] ?? input;
-    try { tasks = JSON.parse(json.replace(/&(amp|lt|gt);/gu, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity])); } catch {}
-    if (!Array.isArray(tasks) || !tasks.length) {
-      await thread.post('Mention the bot, type `dispatch:`, then paste the task list as code: `[{"channel":"C123","prompt":"Task instructions"}]`.');
-      return;
-    }
-    const receipt = Promise.withResolvers();
-    const targets = new Map();
-    try {
-      const results = await Promise.all(tasks.map(async (task, index) => {
-        const label = `Task ${index + 1}`;
-        if (!task || Object.keys(task).length !== 2 || typeof task.channel !== "string"
-          || !/^[CG][A-Z0-9]+$/u.test(task.channel) || typeof task.prompt !== "string" || !task.prompt.trim()) {
-          return `${label}: invalid channel or prompt.`;
-        }
-        if (!current.allowedSlackChannelIds?.includes(task.channel)) return `${label}: destination not approved.`;
-        const authorizeTarget = async (signal) => {
-          const latest = await authorize(signal);
-          if (!latest.allowedSlackChannelIds?.includes(task.channel)) throw new Error("Slack destination is no longer allowed.");
-          return latest;
-        };
-        const channel = chat.thread(slackDestinationId({ channelId: task.channel }));
-        const visibility = async () => {
-          const info = await thread.adapter.fetchChannelInfo(`slack:${task.channel}`);
-          if (info?.isDM || !["workspace", "private"].includes(info?.channelVisibility)) throw new Error("Slack destination visibility is unavailable or unsupported.");
-        };
-        let ts;
-        try {
-          await visibility();
-        } catch {
-          return `${label}: could not verify the destination channel.`;
-        }
-        try {
-          await authorizeTarget();
-          const posted = await channel.post(`Pipa task ${index + 1}`);
-          ts = posted?.id;
-          if (!/^\d+\.\d{6}$/u.test(ts)) throw new Error("Missing Slack message timestamp.");
-        } catch {
-          return `${label}: could not open a thread.`;
-        }
-        const target = chat.thread(slackDestinationId({ channelId: task.channel, threadTs: ts }));
-        const permalink = new URL(`/archives/${task.channel}/p${ts.replace(".", "")}`, slackAuth.url || "https://app.slack.com");
-        const link = `<${permalink}|${label}>`;
-        const callbacks = followCallbacks(target, null, async (signal) => {
-          await visibility();
-          return authorizeTarget(signal);
-        });
-        const admitted = Promise.withResolvers();
-        let submitted = false;
-        const onResponse = async (result, signal) => {
-          await receipt.promise;
-          return callbacks.onResponse(result, signal);
-        };
-        const onError = async (error, signal) => {
-          if (!submitted) return admitted.resolve(`${link}: launch not confirmed.`);
-          await receipt.promise;
-          return callbacks.onError(error, signal);
-        };
-        // V2 follow-ups replace the delivery callback, so keep intake gated until the receipt settles.
-        launching.set(target.id, receipt.promise);
-        targets.set(target.id, async () => {
-          if (!submitted) return;
-          await visibility();
-          await authorizeTarget();
-          await target.post("This task already started, but I couldn't post its launch confirmation. Continue here; don't resend the batch.");
-        });
-        const finished = runner.enqueue(target.id, {
-          prepareTurn: async (signal) => ({ prompt: task.prompt, defaultModel: (await authorizeTarget(signal)).defaultModel }),
-          workingDirectory: config.workingDirectory,
-          contextEnvironment: slackContext(target, message),
-          onSession: async (_id, signal) => { await authorizeTarget(signal); await target.subscribe(); },
-          onSubmitted: () => { submitted = true; admitted.resolve(`${link}: started.`); },
-          onInteraction: callbacks.onInteraction,
-          onPermissionReplied: callbacks.onPermissionReplied,
-          onPermissionsReconciled: callbacks.onPermissionsReconciled,
-          ...(executor.capabilities?.backgroundResponses ? { onResponse, onError } : {}),
-          deliver: onResponse,
-          deliverFailure: onError,
-        });
-        const unconfirmed = () => admitted.resolve(`${link}: launch not confirmed.`);
-        void finished.then(unconfirmed, unconfirmed);
-        return admitted.promise;
-      }));
-      if (await authorize().catch(() => null)) {
-        try {
-          for (const raw of splitSlackMarkdown(results.join("\n"))) await thread.post({ raw });
-        } catch (error) {
-          await Promise.allSettled([...targets.values()].map((notice) => notice()));
-          throw error;
-        }
+  async function dispatch(tasks, { authorize = loadCurrentConfig, requesterId = "", adapter = chat.getAdapter("slack") } = {}) {
+    dispatchShutdown.signal.throwIfAborted();
+    if (!Array.isArray(tasks) || !tasks.length) throw new Error("Provide a non-empty task list.");
+    const pending = Promise.all(tasks.map(async (task, index) => {
+      const failure = (errorCode, errorSummary) => ({ status: "failed", errorCode, errorSummary });
+      if (!task || typeof task.prompt !== "string" || !task.prompt.trim()
+        || typeof task.channel !== "string" || !/^[CG][A-Z0-9]+$/u.test(task.channel)
+        || (task.threadTs != null && (typeof task.threadTs !== "string" || !/^\d+\.\d+$/u.test(task.threadTs)))) {
+        return { index, ...failure("invalid_task", "Invalid prompt or Slack destination.") };
       }
-    } finally {
-      for (const id of targets.keys()) launching.delete(id);
-      receipt.resolve();
-    }
+      const destination = { channelId: task.channel, threadTs: task.threadTs };
+      const controller = new AbortController();
+      const signal = AbortSignal.any([dispatchShutdown.signal, controller.signal]);
+      const authorizeTask = async () => {
+        signal.throwIfAborted();
+        const current = await authorize(signal);
+        authorizeDestination(destination, current);
+        return current;
+      };
+      try {
+        let workingDirectory;
+        if (task.workingDirectory !== undefined) {
+          if (typeof task.workingDirectory !== "string" || !path.isAbsolute(task.workingDirectory)) {
+            return { index, ...failure("invalid_task", "Provide an absolute working directory.") };
+          }
+          try { workingDirectory = await canonicalWorkingDirectory(task.workingDirectory); }
+          catch { return { index, ...failure("invalid_task", "Working directory is unavailable.") }; }
+          if (workingDirectory !== config.workingDirectory && executor.capabilities?.backgroundResponses === false) {
+            return { index, ...failure("invalid_task", "Separate dispatch workspaces require OpenCode V2.") };
+          }
+        }
+        const current = await authorizeTask();
+        let sessionId;
+        const outcome = await runAndDeliver({ prompt: task.prompt, destination, workingDirectory, model: current.defaultModel }, {
+          authorize: async () => {
+            const info = await adapter.fetchChannelInfo(`slack:${task.channel}`).catch(() => null);
+            if (info?.isDM || !["workspace", "private"].includes(info?.channelVisibility)) {
+              throw new RoutineDeniedError("Could not verify the Slack destination.");
+            }
+            await authorizeTask();
+          },
+          signal, requesterId,
+          onSession: async (id) => { await authorizeTask(); sessionId = id; },
+          async abort(reason) {
+            controller.abort(reason);
+            if (sessionId) await executor.abortTurn?.(sessionId, reason);
+          },
+        });
+        return { index, ...outcome };
+      } catch (error) {
+        if (error instanceof RoutineDeniedError) return { index, ...destinationDenied(error) };
+        if (signal.aborted) return { index, ...failure("aborted", "Dispatch was stopped.") };
+        return { index, ...failure("dispatch_failed", "Dispatch could not complete.") };
+      }
+    }));
+    dispatches.add(pending);
+    try { return await pending; }
+    finally { dispatches.delete(pending); }
   }
 
   const handle = async (thread, message, subscribe) => {
@@ -349,22 +344,31 @@ export async function startPipa(options = {}) {
         || (current.mentionOnly && !subscribe && !message.isMention)) throw new Error("Slack destination or requester is no longer allowed.");
       return current;
     };
-    const launch = launching.get(thread.id);
-    if (launch) {
-      await launch;
-      if (!await authorize().catch(() => null)) return;
-    }
     if (!message.author?.isBot && rawText?.startsWith(botMention)) {
       const command = /^\s*dispatch:\s*([\s\S]*)$/iu.exec(rawText.slice(botMention.length));
       if (command) {
-        const pending = (async () => {
-          const current = await authorize().catch(() => null);
-          if (current) await dispatch(thread, message, command[1], authorize, current);
-        })();
-        dispatches.add(pending);
-        try { await pending; }
-        catch { process.stderr.write("Pipa could not deliver a Slack dispatch receipt.\n"); }
-        finally { dispatches.delete(pending); }
+        if (!await authorize().catch(() => null)) return;
+        let tasks;
+        const input = command[1].trim();
+        const json = /^(?<fence>`{1,3})\s*([\s\S]*?)\s*\k<fence>$/u.exec(input)?.[2] ?? input;
+        try { tasks = JSON.parse(json.replace(/&(amp|lt|gt);/gu, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity])); } catch {}
+        try {
+          if (!Array.isArray(tasks) || !tasks.length) {
+            await thread.post('Mention the bot, type `dispatch:`, then paste the task list as code: `[{"channel":"C123","prompt":"Task instructions"}]`.');
+            return;
+          }
+          const results = await dispatch(tasks.map((task) => ({ channel: task?.channel, prompt: task?.prompt })), {
+            authorize, requesterId: message.author.userId, adapter: thread.adapter,
+          });
+          if (!await authorize().catch(() => null)) return;
+          const summary = results.map(({ index, threadUrl, status, errorSummary }) => {
+            const label = `Task ${index + 1}`;
+            return `${threadUrl ? `<${threadUrl}|${label}>` : label}: ${errorSummary ?? status}`;
+          });
+          for (const raw of splitSlackMarkdown(summary.join("\n"))) await thread.post({ raw });
+        } catch {
+          process.stderr.write("Pipa could not deliver a Slack dispatch summary.\n");
+        }
         return;
       }
     }
@@ -429,6 +433,7 @@ export async function startPipa(options = {}) {
   const stop = (reason = new PipaStoppedError()) => {
     if (!accepting) return;
     accepting = false;
+    dispatchShutdown.abort(reason);
     modelPicker.close();
     routineScheduler?.stop(reason);
     runner.close(reason);
@@ -462,6 +467,7 @@ export async function startPipa(options = {}) {
   }
 
   return {
+    dispatch,
     server: server ? { baseUrl: server.baseUrl, owned: server.owned } : null,
     async wait() {
       try {
