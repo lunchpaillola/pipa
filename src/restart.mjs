@@ -62,6 +62,11 @@ function validRequest(request, identity) {
     && (!request.destination || validRestartDestination(request.destination));
 }
 
+export async function restartReactionTarget(identity, home) {
+  const request = await readOptional(fileFor(homePath(home), identity.generation, "request"));
+  if (validRequest(request, identity) && request.destination?.messageTs) return request.destination;
+}
+
 // Generation is identity, not a grant: local execution keeps the existing local-user authority.
 export async function requestRestart({ home, now = Date.now, destination } = {}) {
   home = homePath(home);
@@ -276,8 +281,9 @@ export async function runRestartWorker({ home, id, peer = process, spawn: spawnI
       || child.exitCode != null || child.signalCode != null) {
       throw new Error("Replacement identity not confirmed.");
     }
-    await send(child, { type: "accepted", id }, timing.armMs);
+    // The accepted replacement can now send user-visible success.
     await writePrivateJson(file, { ...statusRecord(id, "completed", "ready", Date.now()), replacement });
+    await send(child, { type: "accepted", id }, timing.armMs);
   } catch (error) {
     if (ownsStatus) await writePrivateJson(file, statusRecord(id, "failed", phase, Date.now(),
       `Restart ${phase} failed.${safeFailure(error)} Inspect Pipa before a manual start; a replacement may still be starting.`));

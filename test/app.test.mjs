@@ -2051,7 +2051,9 @@ test("restores a restarting thread and continues its session", async () => {
   const firstHandlers = {};
   const posts = [];
   const restartEvents = [];
+  const initialReactions = [];
   const requestTs = "2.000001";
+  const destination = { channelId: "C1", threadTs: "1.0", messageTs: requestTs };
   let reactionError = false;
   const sessions = new Map();
   const sessionStore = {
@@ -2059,10 +2061,12 @@ test("restores a restarting thread and continues its session", async () => {
     get: (key) => sessions.get(key) ?? null,
     set: async (key, value) => sessions.set(key, value),
   };
-  let rejectTurn;
   const thread = {
     id: "slack:C1:1.0",
-    adapter: { addReaction: async () => undefined, removeReaction: async () => undefined },
+    adapter: {
+      addReaction: async (...args) => initialReactions.push(["add", ...args]),
+      removeReaction: async (...args) => initialReactions.push(["remove", ...args]),
+    },
     channel: { isDM: false, channelVisibility: "private" },
     subscribe: async () => undefined,
     post: async (text) => posts.push(text),
@@ -2078,19 +2082,21 @@ test("restores a restarting thread and continues its session", async () => {
     executor: {
       runTurn: async ({ onSession }) => {
         await onSession("ses_restart");
-        return new Promise((_, reject) => rejectTurn = reject);
+        return { text: "Restart requested.", sessionId: "ses_restart" };
       },
-      stopAll(reason) { rejectTurn?.(reason); },
+      stopAll() {},
     },
+    restartReactionTarget: async () => destination,
     checkSlackToken: async () => ({ ok: true }),
     sessionStore,
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
 
   await firstHandlers.mention(thread, { id: requestTs, text: "@U1 restart", author: { userId: "U1" }, raw: {} });
-  await waitFor(() => rejectTurn);
+  await waitFor(() => posts.length === 1);
   firstApp.stop(new PipaRestartingError());
   await firstApp.shutdown();
+  assert.deepEqual(initialReactions, [["add", thread.id, requestTs, "eyes"]]);
 
   const replacementHandlers = {};
   const restored = [];
@@ -2129,7 +2135,6 @@ test("restores a restarting thread and continues its session", async () => {
     sessionStore,
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
-  const destination = { channelId: "C1", threadTs: "1.0", messageTs: requestTs };
   const readyReply = ["post", thread.id, "Chopper restarted and is ready."];
   const readyWithReaction = [
     ["remove", thread.id, requestTs, "eyes"],
@@ -2143,11 +2148,11 @@ test("restores a restarting thread and continues its session", async () => {
   await assert.rejects(replacement.postRestartReady({ ...destination, channelId: "C2" }), /not allowed/u);
   assert.deepEqual(restartEvents, [...readyWithReaction, readyReply, ...readyWithReaction]);
   await replacementHandlers.subscribed(thread, { id: "2", text: "how are ya feeling", author: { userId: "U1" }, raw: {} });
-  await waitFor(() => posts.length === 1);
+  await waitFor(() => posts.length === 2);
 
   assert.deepEqual(restored, [thread.id]);
   assert.deepEqual(resumed, ["ses_restart"]);
-  assert.deepEqual(posts, [{ markdown: "Feeling good." }]);
+  assert.deepEqual(posts, [{ markdown: "Restart requested." }, { markdown: "Feeling good." }]);
   await replacement.shutdown();
 });
 

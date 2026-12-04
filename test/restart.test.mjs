@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { acquireInstanceLock, pipaPaths, writePrivateJson } from "../src/state.mjs";
-import { requestRestart, restartStatus, startRestartWatcher, runRestartWorker, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
+import { requestRestart, restartReactionTarget, restartStatus, startRestartWatcher, runRestartWorker, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
 
 async function fixture(t) {
   const home = await mkdtemp(path.join(os.tmpdir(), "pipa-restart-"));
@@ -23,6 +23,7 @@ test("concurrent requests join one immutable generation attempt", async (t) => {
   assert.equal(new Set(requests.map((request) => request.id)).size, 1);
   assert.equal(requests[0].generation, release.identity.generation);
   assert.equal((await restartStatus({ home })).state, "requested");
+  assert.equal(await restartReactionTarget(release.identity, home), undefined);
 });
 
 test("worker launch failure leaves original alive and saves a safe failure", async (t) => {
@@ -81,6 +82,7 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
   const { home, release } = await fixture(t);
   const request = await requestRestart({ home, destination: { channelId: "C123", threadTs: "123.456", messageTs: "124.567" } });
   assert.deepEqual(request.destination, { channelId: "C123", threadTs: "123.456", messageTs: "124.567" });
+  assert.deepEqual(await restartReactionTarget(release.identity, home), request.destination);
   const [worker, workerPeer] = peers();
   const [replacement, replacementPeer] = peers();
   replacement.pid = 4242;
@@ -126,6 +128,7 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
             await writePrivateJson(pipaPaths(home).lock, identity);
             assert.equal((await restartStatus({ home })).state, "running");
             await reportRestartReady(identity, { peer: replacementPeer, environment: options.env });
+            assert.equal((await restartStatus({ home })).state, "completed");
           })();
           return replacement;
         },

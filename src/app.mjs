@@ -191,10 +191,16 @@ export async function startPipa(options = {}) {
   chat.onModalSubmit?.("pipa_custom", interactions.onCustomAnswer);
 
   const finishPendingReactions = async (conversationKey, currentMessage, emoji) => {
+    // A turn can finish before the restart watcher shuts this instance down.
+    const restartTarget = await options.restartReactionTarget?.().catch(() => undefined);
     const pending = pendingReactions.get(conversationKey) ?? [];
     if (pending.at(-1)?.message !== currentMessage) return;
     pendingReactions.delete(conversationKey);
-    for (const entry of pending) await finishReaction(entry.thread, entry.message, entry.message === currentMessage ? emoji : null);
+    const channelId = conversationKey.split(":")[1];
+    for (const entry of pending) {
+      if (restartTarget?.channelId === channelId && restartTarget.messageTs === entry.message.id) continue;
+      await finishReaction(entry.thread, entry.message, entry.message === currentMessage ? emoji : null);
+    }
   };
 
   function followCallbacks(thread, message, authorize) {
