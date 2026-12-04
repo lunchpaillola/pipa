@@ -39,8 +39,8 @@ async function main(argv = process.argv.slice(2), io = { input: stdin, output: s
 async function dispatch(argv, io) {
   const usage = `Usage: pipa dispatch --file <tasks.json>
 Run an approved batch in parallel on the running local Pipa Socket profile.
-Provide a JSON array of tasks, each with prompt and channel (Slack ID), plus
-optional absolute workingDirectory (defaults to the profile directory).
+Provide a JSON array of tasks, each with prompt and channel (Slack ID).
+Tasks run in the profile's working directory, like routines.
 Each result starts a new thread in its destination channel.
 The command returns a JSON outcome per task, in input order, after delivery.
 `;

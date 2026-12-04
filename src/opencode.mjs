@@ -145,6 +145,7 @@ export function createOpenCodeExecutor(options = {}) {
   const pollIntervalMs = options.pollIntervalMs ?? 1_000;
   const useDataUrls = !isLoopbackUrl(baseUrl);
   const remove = options.rm ?? rm;
+  const artifactRoot = options.artifactRoot;
   const active = new Set();
   const activeSessions = new Map();
   let adapter;
@@ -172,7 +173,6 @@ export function createOpenCodeExecutor(options = {}) {
   }
 
   async function prepareArtifacts(sessionId, workingDirectory, persistent = false) {
-    const artifactRoot = typeof options.artifactRoot === "function" ? options.artifactRoot(workingDirectory) : options.artifactRoot;
     if (useDataUrls || !artifactRoot) return;
     try {
       await mkdir(artifactRoot, { recursive: true, mode: 0o700 });
@@ -499,7 +499,7 @@ async function stageAttachments(attachments, temporaryDirectory, useDataUrls, si
 function turnInstructions(contextEnvironment, artifactDirectory, richReply) {
   const context = Object.entries(contextEnvironment).filter(([, value]) => value !== undefined && value !== null && String(value));
   const instructions = ["For scheduling requests, consult `pipa routine --help`, convert timezone wording to an IANA timezone, preview first, show the normalized details, and create only after user confirmation."];
-  instructions.push("When asked to dispatch an approved batch, consult `pipa dispatch --help` and run it on the Pipa host using its local profile. Supply a prompt, working directory, and approved Slack destination per task. Keep long batches running in the background; if the connection drops, verify what ran before retrying. Do not relay dispatch commands through Slack.");
+  instructions.push("When asked to dispatch an approved batch, consult `pipa dispatch --help` and run it on the Pipa host using its local profile. Supply a prompt and approved Slack channel per task. Keep long batches running in the background; if the connection drops, verify what ran before retrying. Do not relay dispatch commands through Slack.");
   const restartCommand = contextEnvironment.PIPA_MESSAGE_CHANNEL === "slack" && contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID
     ? `pipa restart --channel ${contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID}${contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS ? ` --thread ${contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS}` : ""}`
     : "pipa restart";

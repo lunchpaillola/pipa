@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1336,7 +1336,7 @@ test("starts and health-checks OpenCode before Slack, then stops only the owned 
     },
     createExecutor: ({ artifactRoot, baseUrl, onFatal, connection }) => {
       events.push(`executor:${baseUrl}`);
-      assert.equal(artifactRoot("/work"), path.join("/work", ".pipa", "artifacts"));
+      assert.equal(artifactRoot, path.join("/work", ".pipa", "artifacts"));
       assert.equal(onFatal, undefined, "Request failures must not stop the server");
       assert.equal(connection, server.connection);
       return { runTurn: async () => undefined, stopAll: () => events.push("executor:stop") };
@@ -2460,7 +2460,6 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   const posts = [];
   const calls = [];
   const sessions = new Map();
-  const capabilities = { backgroundResponses: true };
   const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: [] };
   const cwd = await mkdtemp(path.join(os.tmpdir(), "pipa-dispatch-"));
   const paths = pipaPaths(cwd);
@@ -2478,7 +2477,7 @@ test("local dispatch uses the routine destination policy and reports delivery fa
     paths,
     loadCurrentConfig: async () => config,
     sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, id) => { sessions.set(key, id); } },
-    executor: { capabilities, stopAll() {}, runTurn: async (input) => {
+    executor: { stopAll() {}, runTurn: async (input) => {
       calls.push(input);
       const sessionId = `ses_${input.prompt}`;
       await input.onSession(sessionId);
@@ -2499,7 +2498,7 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   ]), paths);
   assert.deepEqual(outcomes.map(({ status, errorCode }) => [status, errorCode]), [["failed", "delivery_failed"], ["succeeded", undefined]]);
   assert.deepEqual(calls.map(({ prompt }) => prompt).sort(), ["delivered", "undelivered"]);
-  assert.equal(calls.find(({ prompt }) => prompt === "delivered").workingDirectory, await realpath(cwd));
+  assert.deepEqual(calls.map(({ workingDirectory }) => workingDirectory), [config.workingDirectory, config.workingDirectory]);
   assert.deepEqual(posts, [["slack:C3:", { markdown: "delivered" }]]);
   assert.equal(sessions.get("slack:C3:101.000001"), "ses_delivered");
   assert.equal(sessions.has("slack:C3:100.000001"), false, "a supplied thread ID never redirects dispatch");
@@ -2513,15 +2512,6 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   const [empty] = await app.dispatch([{ channel: "C3", prompt: "empty" }]);
   assert.equal(empty.errorCode, "no_result");
   assert.equal(posts.length, 1);
-  const [relative] = await app.dispatch([{ channel: "C3", workingDirectory: ".", prompt: "relative" }]);
-  assert.match(relative.errorSummary, /absolute/u);
-  if (process.platform === "win32") {
-    const [driveRelative] = await app.dispatch([{ channel: "C3", workingDirectory: "\\repo", prompt: "current drive" }]);
-    assert.match(driveRelative.errorSummary, /absolute/u);
-  }
-  capabilities.backgroundResponses = false;
-  const [legacy] = await app.dispatch([{ channel: "C3", workingDirectory: cwd, prompt: "v1 alternate workspace" }]);
-  assert.match(legacy.errorSummary, /require OpenCode V2/u);
   assert.deepEqual(calls.slice(3).map(({ prompt }) => prompt), ["empty"]);
 });
 

@@ -280,17 +280,17 @@ To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTIN
 Ask your bot to dispatch the approved tasks and specify where the results should
 go. The agent calls `pipa dispatch --file tasks.json` on the Pipa host, using the
 running local Socket profile. Each task is a standalone prompt and Slack
-channel, with an optional absolute workspace path:
+channel:
 
 ```json
 [
-  {"channel":"C123","prompt":"Check the release notes","workingDirectory":"/path/to/worktree"},
+  {"channel":"C123","prompt":"Check the release notes"},
   {"channel":"C456","prompt":"Draft a test checklist"}
 ]
 ```
 
-Each task starts its own OpenCode session immediately. Alternate workspaces
-require OpenCode v2. Each result starts a new thread in the chosen channel;
+Each task starts its own OpenCode session in the profile's working directory,
+just like a routine. Each result starts a new thread in the chosen channel;
 replies there continue the session. The command returns per-task outcomes and
 any result links after the batch finishes; a
 delivery failure does not retry execution. Access to the local profile grants

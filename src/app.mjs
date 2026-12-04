@@ -75,7 +75,7 @@ export async function startPipa(options = {}) {
   try {
     options.signal?.throwIfAborted();
     executor = options.executor ?? (options.createExecutor ?? createOpenCodeExecutor)({
-      artifactRoot: (directory) => path.join(directory, ".pipa", "artifacts"),
+      artifactRoot: path.join(config.workingDirectory, ".pipa", "artifacts"),
       baseUrl: server.baseUrl,
       connection: server.connection,
     });
@@ -118,7 +118,7 @@ export async function startPipa(options = {}) {
         prompt: task.prompt,
         ...(model ? { model } : {}),
         sessionId: null,
-        workingDirectory: task.workingDirectory ?? config.workingDirectory,
+        workingDirectory: config.workingDirectory,
         contextEnvironment: {
           PIPA_MESSAGE_CHANNEL: "slack",
           PIPA_CURRENT_SLACK_CHANNEL_ID: channelId,
@@ -266,20 +266,8 @@ export async function startPipa(options = {}) {
         return current;
       };
       try {
-        let workingDirectory;
-        if (task.workingDirectory !== undefined) {
-          if (typeof task.workingDirectory !== "string" || !path.isAbsolute(task.workingDirectory)
-            || (process.platform === "win32" && path.parse(task.workingDirectory).root.length === 1)) {
-            return { index, ...failure("invalid_task", "Provide an absolute working directory.") };
-          }
-          try { workingDirectory = await canonicalWorkingDirectory(task.workingDirectory); }
-          catch { return { index, ...failure("invalid_task", "Working directory is unavailable.") }; }
-          if (workingDirectory !== config.workingDirectory && executor.capabilities?.backgroundResponses === false) {
-            return { index, ...failure("invalid_task", "Separate dispatch workspaces require OpenCode V2.") };
-          }
-        }
         let sessionId;
-        const outcome = await runAndDeliver({ prompt: task.prompt, destination, workingDirectory }, {
+        const outcome = await runAndDeliver({ prompt: task.prompt, destination }, {
           authorize: authorizeTask,
           signal, requesterId,
           onSession: (id) => { sessionId = id; },
