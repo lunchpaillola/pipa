@@ -45,7 +45,7 @@ export function createV2Adapter(options) {
   }
 
   async function report(observer, error) {
-    await observer.onError?.(error, observer.controller.signal);
+    if (!observer.firstResponseWaiter) await observer.onError?.(error, observer.controller.signal);
     settleWaiters(observer, undefined, error);
   }
 
@@ -107,7 +107,7 @@ export function createV2Adapter(options) {
       if (entry.accepted) return;
       if (entry.external) throw new Error("OpenCode request is already settled.");
       signal.throwIfAborted();
-      const onResponse = observer.onResponse;
+      const onResponse = observer.firstResponseWaiter ? undefined : observer.onResponse;
       entry.submitting = true;
       const native = { sessionID: request.sessionID, ...(kind === "form" ? { formID: request.id } : { requestID: request.id }) };
       try {

@@ -1006,6 +1006,27 @@ test("explicit permission rejection settles a background turn without a native i
   assert.equal(f.requests.filter((r) => r.path.endsWith("/per_background_reject/reply")).length, 1);
 });
 
+test("dispatch permission rejection returns once and keeps the later-response follower", async (t) => {
+  const f = await fixture(t);
+  const responses = [];
+  let interaction;
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    onInteraction: async (item) => { interaction = item; return { type: "cancelled" }; },
+    onResponse: async (text) => { responses.push(text); },
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  const permission = { id: "per_dispatch_reject", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => interaction);
+  await interaction.submit({ type: "reject" });
+  assert.equal(await first, "Stopped after a permission was rejected.");
+  f.reply("ses_one", "msg_later", "Later update");
+  await until(() => responses.includes("Later update"));
+  assert.deepEqual(responses, ["Later update"]);
+});
+
 test("question dismissal interrupts and settles a background turn without a reply", async (t) => {
   const f = await fixture(t);
   const responses = [];

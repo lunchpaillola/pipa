@@ -114,6 +114,12 @@ export async function startPipa(options = {}) {
     const thread = chat.thread(slackDestinationId(task.destination));
     const model = task.model ?? authorization?.defaultModel;
     const firstDelivery = isDispatch && executor.capabilities?.backgroundResponses ? Promise.withResolvers() : null;
+    async function forwardUpdate(update, followSignal) {
+      const resultThread = await firstDelivery.promise;
+      if (!resultThread || followSignal.aborted) return;
+      if (!await authorize().catch(() => null) || followSignal.aborted) return;
+      await postResult(resultThread, update, followSignal);
+    }
     let denied = false;
     let result;
     try {
@@ -147,12 +153,8 @@ export async function startPipa(options = {}) {
         onPermissionsReconciled: interactions.onPermissionsReconciled,
         ...(firstDelivery ? {
           waitForFirstResponse: true,
-          onResponse: async (update, followSignal) => {
-            const resultThread = await firstDelivery.promise;
-            if (!resultThread || followSignal.aborted) return;
-            if (!await authorize().catch(() => null) || followSignal.aborted) return;
-            await postResult(resultThread, update, followSignal);
-          },
+          onResponse: forwardUpdate,
+          onError: (error, followSignal) => forwardUpdate({ text: `${config.botName} failed: ${safeError(error)}` }, followSignal),
         } : {}),
       });
     } catch (error) {

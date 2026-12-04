@@ -2530,6 +2530,8 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   assert.equal(delivered.waitForFirstResponse, true);
   await delivered.onResponse({ text: "Later update", sessionId: "ses_delivered" }, new AbortController().signal);
   assert.deepEqual(posts.pop(), ["slack:C3:101.000001", { markdown: "Later update" }]);
+  await delivered.onError(new Error("Later OpenCode failure"), new AbortController().signal);
+  assert.deepEqual(posts.pop(), ["slack:C3:101.000001", { markdown: "Pipa failed: Later OpenCode failure" }]);
 
   const [partial] = await app.dispatch([{ channel: "C3", prompt: "long" }]);
   assert.equal(partial.errorCode, "delivery_failed");
