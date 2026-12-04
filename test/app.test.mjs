@@ -2388,7 +2388,14 @@ test("Slack dispatch runs independent tasks and uses the result as the continuab
   const sessions = new Map();
   const finish = Promise.withResolvers();
   adapter._client.users.info = async () => ({ ok: true, user: { id: "U1", name: "tester" } });
-  adapter._client.conversations.info = async ({ channel }) => ({ ok: true, channel: { id: channel, is_ext_shared: channel === "C6" } });
+  let destinationLookups = 0;
+  adapter._client.conversations.info = async ({ channel }) => {
+    if (channel === "C6") {
+      destinationLookups++;
+      throw new Error("missing_scope");
+    }
+    return { ok: true, channel: { id: channel } };
+  };
   adapter._client.assistant.threads.setStatus = async () => ({ ok: true });
   adapter.addReaction = adapter.removeReaction = async () => undefined;
   adapter.uploadFiles = async (files, channel, threadTs) => {
@@ -2425,9 +2432,9 @@ test("Slack dispatch runs independent tasks and uses the result as the continuab
   await send("What could I dispatch?", { ts: "9.000001" });
   await waitFor(() => posts.some((item) => item.thread_ts === "9.000001"));
   assert.equal(posts.some((item) => !item.thread_ts), false);
-  const command = 'dispatch: ```\n[{"channel":"C2","prompt":"alpha &amp; beta"},{"channel":"C3","prompt":"gamma"},{"channel":"C4","prompt":"unpostable"},{"channel":"C5","prompt":"denied"},{"channel":"C6","prompt":"external"}]\n```';
+  const command = 'dispatch: ```\n[{"channel":"C2","prompt":"alpha &amp; beta"},{"channel":"C3","prompt":"gamma"},{"channel":"C4","prompt":"unpostable"},{"channel":"C5","prompt":"denied"},{"channel":"C6","prompt":"no metadata scope"}]\n```';
   const submitted = Promise.all([send(command), send(command)]);
-  await waitFor(() => calls.length === 4);
+  await waitFor(() => posts.some((item) => item.channel === "C6" && item.markdown_text === "no metadata scope"));
   await waitFor(() => posts.some((item) => item.channel === "C2" && item.markdown_text === "alpha & beta"));
   assert.equal(posts.some((item) => item.channel === "C3"), false);
   finish.resolve();
@@ -2439,9 +2446,10 @@ test("Slack dispatch runs independent tasks and uses the result as the continuab
   const receipt = posts.find((item) => item.thread_ts === "10.000001").text;
   assert.match(receipt, /archives\/C2\/p\d+\|Task 1>: succeeded/u);
   assert.match(receipt, /archives\/C3\/p\d+\|Task 2>: succeeded/u);
-  assert.match(receipt, /Task 3:.*delivery.*Task 4:.*allowed.*Task 5:.*verify/su);
-  assert.deepEqual(calls.slice(1, 4).map((input) => input.prompt).sort(), ["alpha & beta", "gamma", "unpostable"]);
-  assert.deepEqual(posts.filter((item) => !item.thread_ts).map((item) => item.channel).sort(), ["C2", "C3", "C4"]);
+  assert.match(receipt, /Task 3:.*delivery.*Task 4:.*allowed.*Task 5>: succeeded/su);
+  assert.deepEqual(calls.slice(1, 5).map((input) => input.prompt).sort(), ["alpha & beta", "gamma", "no metadata scope", "unpostable"]);
+  assert.deepEqual(posts.filter((item) => !item.thread_ts).map((item) => item.channel).sort(), ["C2", "C3", "C4", "C6"]);
+  assert.equal(destinationLookups, 0);
   await waitFor(() => posts.some((item) => item.channel === "C3" && item.markdown_text?.includes("continue gamma")));
   const alphaResult = [...sessions.keys()].find((key) => key.startsWith("slack:C2:"));
   assert.deepEqual(uploads, [{ names: ["alpha.txt"], channel: "C2", threadTs: alphaResult.split(":").at(-1) }]);
@@ -2459,7 +2467,6 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const app = await startPipa({
     chat: { onNewMention() {}, onSubscribedMessage() {},
-      getAdapter: () => ({ fetchChannelInfo: async () => ({ channelVisibility: "workspace" }) }),
       thread: (id) => ({ subscribe: async () => {}, post: async (value) => {
         if (id === "slack:C2:") throw new Error("Slack disconnected");
         posts.push([id, value]);

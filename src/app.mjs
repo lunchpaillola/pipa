@@ -101,20 +101,22 @@ export async function startPipa(options = {}) {
   const destinationDenied = (error) => ({ status: "denied", errorCode: "destination_denied", errorSummary: error.message || "Slack destination is not allowed." });
 
   async function runAndDeliver(task, { authorize, signal, onSession, abort, requesterId = "" }) {
+    let authorization;
     try {
-      await authorize();
+      authorization = await authorize();
     } catch (error) {
       if (error instanceof RoutineDeniedError) return destinationDenied(error);
       throw error;
     }
     const { channelId, threadTs } = task.destination;
     const thread = chat.thread(slackDestinationId(task.destination));
+    const model = task.model ?? authorization?.defaultModel;
     let denial;
     let result;
     try {
       result = await executor.runTurn({
         prompt: task.prompt,
-        ...(task.model ? { model: task.model } : {}),
+        ...(model ? { model } : {}),
         sessionId: null,
         workingDirectory: task.workingDirectory ?? config.workingDirectory,
         contextEnvironment: {
@@ -245,7 +247,7 @@ export async function startPipa(options = {}) {
     };
   }
 
-  async function dispatch(tasks, { authorize = loadCurrentConfig, requesterId = "", adapter = chat.getAdapter("slack") } = {}) {
+  async function dispatch(tasks, { authorize = loadCurrentConfig, requesterId = "" } = {}) {
     dispatchShutdown.signal.throwIfAborted();
     if (!Array.isArray(tasks) || !tasks.length) throw new Error("Provide a non-empty task list.");
     const pending = Promise.all(tasks.map(async (task, index) => {
@@ -276,18 +278,11 @@ export async function startPipa(options = {}) {
             return { index, ...failure("invalid_task", "Separate dispatch workspaces require OpenCode V2.") };
           }
         }
-        const current = await authorizeTask();
         let sessionId;
-        const outcome = await runAndDeliver({ prompt: task.prompt, destination, workingDirectory, model: current.defaultModel }, {
-          authorize: async () => {
-            const info = await adapter.fetchChannelInfo(`slack:${task.channel}`).catch(() => null);
-            if (info?.isDM || !["workspace", "private"].includes(info?.channelVisibility)) {
-              throw new RoutineDeniedError("Could not verify the Slack destination.");
-            }
-            await authorizeTask();
-          },
+        const outcome = await runAndDeliver({ prompt: task.prompt, destination, workingDirectory }, {
+          authorize: authorizeTask,
           signal, requesterId,
-          onSession: async (id) => { await authorizeTask(); sessionId = id; },
+          onSession: (id) => { sessionId = id; },
           async abort(reason) {
             controller.abort(reason);
             if (sessionId) await executor.abortTurn?.(sessionId, reason);
@@ -295,7 +290,6 @@ export async function startPipa(options = {}) {
         });
         return { index, ...outcome };
       } catch (error) {
-        if (error instanceof RoutineDeniedError) return { index, ...destinationDenied(error) };
         if (signal.aborted) return { index, ...failure("aborted", "Dispatch was stopped.") };
         return { index, ...failure("dispatch_failed", "Dispatch could not complete.") };
       }
@@ -346,7 +340,7 @@ export async function startPipa(options = {}) {
             return;
           }
           const results = await dispatch(tasks.map((task) => ({ channel: task?.channel, prompt: task?.prompt })), {
-            authorize, requesterId: message.author.userId, adapter: thread.adapter,
+            authorize, requesterId: message.author.userId,
           });
           if (!await authorize().catch(() => null)) return;
           const summary = results.map(({ index, threadUrl, status, errorSummary }) => {

@@ -304,9 +304,9 @@ a code block. The manual command uses the profile's working directory:
 ```
 
 As with routines, a configured channel allowlist restricts destinations; an
-empty list adds no filter. The bot still needs access to verify and post in each
-channel. Reply to a result to continue the session, mentioning the bot again if
-mention-only mode is enabled.
+empty list adds no filter. Slack applies the bot's normal posting permissions
+when Pipa delivers the result. Reply to a result to continue the session,
+mentioning the bot again if mention-only mode is enabled.
 
 ### Routines
 
