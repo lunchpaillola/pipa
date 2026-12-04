@@ -52,7 +52,7 @@ export function createV1Adapter({ request, baseUrl, fetchImpl, headers, pollInte
         : last?.providerID && last?.modelID ? { providerID: last.providerID, modelID: last.modelID } : null;
       return { sessionId, threadModel, baseline: new Set(messages.map((message) => message?.info?.id).filter(Boolean)) };
     },
-    async execute({ sessionId, baseline, threadModel, model, defaultModel, workingDirectory, controller, prompt, files, instructions, onInteraction, onPermissionReplied, onPermissionsReconciled }) {
+    async execute({ sessionId, baseline, threadModel, model, defaultModel, workingDirectory, controller, prompt, files, instructions, onSubmitted, onInteraction, onPermissionReplied, onPermissionsReconciled }) {
       const selectedModel = normalizeModel(model ?? threadModel ?? defaultModel);
       let dismissed;
       let permissionRejected = false;
@@ -77,6 +77,7 @@ export function createV1Adapter({ request, baseUrl, fetchImpl, headers, pollInte
           }, workingDirectory, admission, [204]);
         } finally { clearTimeout(timeout); }
         controller.signal.throwIfAborted();
+        onSubmitted?.();
         while (true) {
           const [messages, statuses] = await Promise.all([
             request(`/session/${encodeURIComponent(sessionId)}/message?limit=1`, { method: "GET" }, workingDirectory, controller),
