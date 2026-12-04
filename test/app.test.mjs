@@ -2425,7 +2425,7 @@ test("explicit Slack dispatch launches independent, continuable threads and repo
   await send("What could I dispatch?", { ts: "9.000001" });
   await waitFor(() => posts.some((item) => item.thread_ts === "9.000001"));
   assert.equal(posts.some((item) => !item.thread_ts), false);
-  const command = 'dispatch: [{"channel":"C2","prompt":"alpha &amp; beta"},{"channel":"C3","prompt":"gamma"},{"channel":"C4","prompt":"unpostable"},{"channel":"C5","prompt":"denied"},{"channel":"C6","prompt":"external"}]';
+  const command = 'dispatch: ```\n[{"channel":"C2","prompt":"alpha &amp; beta"},{"channel":"C3","prompt":"gamma"},{"channel":"C4","prompt":"unpostable"},{"channel":"C5","prompt":"denied"},{"channel":"C6","prompt":"external"}]\n```';
   await Promise.all([send(command), send(command)]);
   await waitFor(() => calls.length === 3);
   const threadTs = calls.find((input) => input.prompt === "gamma").contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS;

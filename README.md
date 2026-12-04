@@ -278,7 +278,8 @@ To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTIN
 ### Dispatch tasks in parallel from Slack
 
 Mention your bot and send `dispatch:` followed by a JSON list. Give each task a
-Slack channel ID and a standalone prompt. Use actual channel IDs rather than
+Slack channel ID and a standalone prompt. Paste the list as inline code or a
+Slack code block so the editor preserves straight quotes. Use channel IDs rather than
 `#channel` mentions. For example:
 
 ```text

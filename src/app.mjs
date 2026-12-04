@@ -225,9 +225,10 @@ export async function startPipa(options = {}) {
 
   async function dispatch(thread, message, input, authorize) {
     let tasks;
-    try { tasks = JSON.parse(input.replace(/&(amp|lt|gt);/gu, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity])); } catch {}
+    const json = /^(?<fence>`{1,3})\s*([\s\S]*?)\s*\k<fence>$/u.exec(input.trim())?.[2] ?? input;
+    try { tasks = JSON.parse(json.replace(/&(amp|lt|gt);/gu, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity])); } catch {}
     if (!Array.isArray(tasks) || !tasks.length) {
-      await thread.post('Use `dispatch: [{"channel":"C123","prompt":"Task instructions"}]` after mentioning the bot.');
+      await thread.post('Mention the bot, type `dispatch:`, then paste the task list as code: `[{"channel":"C123","prompt":"Task instructions"}]`.');
       return;
     }
     const receipt = Promise.withResolvers();
