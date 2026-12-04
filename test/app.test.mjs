@@ -2480,7 +2480,7 @@ test("local dispatch uses the routine destination policy and reports delivery fa
     paths,
     loadCurrentConfig: async () => config,
     sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, id) => { sessions.set(key, id); } },
-    executor: { stopAll() {}, runTurn: async (input) => {
+    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, runTurn: async (input) => {
       calls.push(input);
       const sessionId = `ses_${input.prompt}`;
       await input.onSession(sessionId);
@@ -2526,6 +2526,10 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   assert.equal(empty.errorCode, "no_result");
   assert.equal(posts.length, 1);
   assert.deepEqual(calls.slice(3).map(({ prompt }) => prompt), ["empty"]);
+  const delivered = calls.find(({ prompt }) => prompt === "delivered");
+  assert.equal(delivered.waitForFirstResponse, true);
+  await delivered.onResponse({ text: "Later update", sessionId: "ses_delivered" }, new AbortController().signal);
+  assert.deepEqual(posts.pop(), ["slack:C3:101.000001", { markdown: "Later update" }]);
 
   const [partial] = await app.dispatch([{ channel: "C3", prompt: "long" }]);
   assert.equal(partial.errorCode, "delivery_failed");

@@ -195,6 +195,22 @@ test("native events deliver initial and later background responses after admissi
   assert.equal(f.requests.find((r) => r.path.endsWith("/prompt")).body.text, "exact prompt");
 });
 
+test("a result waiter receives the first native response and the follower delivers only later responses", async (t) => {
+  const f = await fixture(t);
+  const later = [];
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    onResponse: async (text) => later.push(text),
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  f.reply("ses_one", "msg_first", "First result");
+  f.reply("ses_one", "msg_later", "Later update");
+  assert.equal(await first, "First result");
+  await until(() => later.length === 1);
+  assert.deepEqual(later, ["Later update"]);
+  assert.equal(f.requests.filter((request) => request.path.endsWith("/prompt")).length, 1);
+});
+
 test("native session creation accepts returned identity without a directory-spelling veto", async (t) => {
   const f = await fixture(t, { onRequest: ({ req, url, json }) => {
     if (url.pathname !== "/api/session" || req.method !== "POST") return;

@@ -291,7 +291,8 @@ is a standalone prompt and Slack channel:
 
 Each task starts its own OpenCode session in the profile's working directory,
 just like a routine. Each result starts a new thread in the chosen channel;
-replies there continue the session. The command returns per-task outcomes and
+later OpenCode v2 responses go to that thread, and replies continue the session.
+The command returns per-task outcomes and
 any result links after the batch finishes; a
 delivery failure does not retry execution. Access to the local profile grants
 the same local OpenCode authority as running a routine.

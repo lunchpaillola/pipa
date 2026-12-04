@@ -37,6 +37,7 @@ export function createV2Adapter(options) {
   }
 
   function settleWaiters(observer, value, error) {
+    observer.firstResponseWaiter = undefined;
     for (const waiter of observer.waiters) {
       if (error) waiter.reject(error);
       else waiter.resolve(value);
@@ -315,7 +316,8 @@ export function createV2Adapter(options) {
     const text = message.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n").trim();
     // A failed Slack post may have sent earlier chunks; never replay the whole response.
     observer.delivered.add(message.id);
-    if (text) {
+    // Dispatch uses the first result to open its Slack thread; only later responses go to the follower.
+    if (text && !observer.firstResponseWaiter) {
       await observer.onResponse?.(text, message.id, observer.controller.signal);
     }
     settleWaiters(observer, text);
@@ -344,7 +346,10 @@ export function createV2Adapter(options) {
         await observer.initialized.promise;
       })();
     }
-    if (waiter) observer.waiters.add(waiter);
+    if (waiter) {
+      observer.waiters.add(waiter);
+      if (input.waitForFirstResponse) observer.firstResponseWaiter = waiter;
+    }
     observer.persistent ||= persistent;
     for (const key of ["onResponse", "onError", "onInteraction", "onPermissionReplied", "onPermissionsReconciled"]) if (input[key] !== undefined) observer[key] = input[key];
     try {
@@ -397,7 +402,7 @@ export function createV2Adapter(options) {
       const signal = input.controller.signal;
       signal.throwIfAborted();
       controllers.add(input.controller);
-      const waiter = input.onResponse ? null : Promise.withResolvers();
+      const waiter = input.onResponse && !input.waitForFirstResponse ? null : Promise.withResolvers();
       if (waiter) void waiter.promise.catch(() => undefined);
       const cancelled = Promise.withResolvers();
       void cancelled.promise.catch(() => undefined);
@@ -434,7 +439,7 @@ export function createV2Adapter(options) {
           // This typed prompt rejection precedes admission; transport-uncertain requests are never replayed.
           await client.session.prompt(prompt, { signal });
         }
-        if (input.onResponse) return { pending: true };
+        if (!waiter) return { pending: true };
         return await waiter.promise;
       } catch (error) {
         if (signal.aborted) throw signal.reason;
@@ -443,6 +448,7 @@ export function createV2Adapter(options) {
         controllers.delete(input.controller);
         signal.removeEventListener("abort", abort);
         if (waiter) observer?.waiters.delete(waiter);
+        if (observer?.firstResponseWaiter === waiter && waiter) observer.firstResponseWaiter = undefined;
         if (observer && !observer.persistent && !observer.waiters.size) detach(observer);
       }
     },

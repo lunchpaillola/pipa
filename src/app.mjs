@@ -113,6 +113,7 @@ export async function startPipa(options = {}) {
     const { channelId, threadTs } = task.destination;
     const thread = chat.thread(slackDestinationId(task.destination));
     const model = task.model ?? authorization?.defaultModel;
+    const firstDelivery = isDispatch && executor.capabilities?.backgroundResponses ? Promise.withResolvers() : null;
     let denied = false;
     let result;
     try {
@@ -144,14 +145,25 @@ export async function startPipa(options = {}) {
         }, interaction),
         onPermissionReplied: interactions.onPermissionReplied,
         onPermissionsReconciled: interactions.onPermissionsReconciled,
+        ...(firstDelivery ? {
+          waitForFirstResponse: true,
+          onResponse: async (update, followSignal) => {
+            const resultThread = await firstDelivery.promise;
+            if (!resultThread || followSignal.aborted) return;
+            if (!await authorize().catch(() => null) || followSignal.aborted) return;
+            await postResult(resultThread, update, followSignal);
+          },
+        } : {}),
       });
     } catch (error) {
+      firstDelivery?.resolve(null);
       if (denied) return destinationDenied;
       if (signal.aborted) throw error;
       return { status: "failed", errorCode: "executor_failed",
         errorSummary: isDispatch ? safeError(error) || "OpenCode execution failed." : "Routine execution failed." };
     }
     const outcome = { status: "succeeded", ...(isDispatch ? { sessionId: result.sessionId } : {}) };
+    let linkedThread;
     try {
       await authorize();
       signal.throwIfAborted();
@@ -169,6 +181,7 @@ export async function startPipa(options = {}) {
         if (result.sessionId) {
           await sessionStore.set(key, result.sessionId);
           await resultThread.subscribe();
+          linkedThread = resultThread;
         }
         return resultThread;
       };
@@ -196,6 +209,8 @@ export async function startPipa(options = {}) {
       return { ...outcome, status: "failed", errorCode: "delivery_failed",
         errorSummary: outcome.threadUrl ? "Slack result posted, but delivery or thread setup was incomplete."
           : isDispatch ? "Slack result delivery failed." : "Routine result delivery failed." };
+    } finally {
+      firstDelivery?.resolve(linkedThread);
     }
     return outcome;
   }
