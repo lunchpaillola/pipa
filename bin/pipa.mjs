@@ -13,7 +13,7 @@ import { acquireInstanceLock, createManifest, createManifestUrl, loadConfig, sto
 import { initializePipa, startPipa } from "../src/app.mjs";
 import { PipaRestartingError, startOpenCodeServer } from "../src/opencode.mjs";
 import { createRoutine, deleteRoutine, editRoutine, loadRoutineState, requestRoutineRun } from "../src/routines.mjs";
-import { requestRestart, restartReactionTarget, restartStatus, startRestartWatcher, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
+import { requestRestart, restartStatus, startRestartWatcher, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
 
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 
@@ -431,9 +431,7 @@ async function start(io) {
       await Promise.race([server.ready(), signal.promise]);
     } else {
       io.output.write("Waiting for OpenCode... Ctrl+C to stop.\n");
-      app = await startPipa({ config, signal: startup.signal,
-        restartReactionTarget: () => restartReactionTarget(releaseLock.identity),
-      });
+      app = await startPipa({ config, signal: startup.signal });
       io.output.write(app.server.owned
         ? `Pipa started a private OpenCode server at ${app.server.baseUrl}.\n`
         : `Pipa is using the configured OpenCode server at ${app.server.baseUrl}.\n`);
@@ -445,7 +443,11 @@ async function start(io) {
     if (!stopping) {
       watcher = startRestartWatcher({
         identity: releaseLock.identity,
-        shutdown: () => { stop("SIGTERM", new PipaRestartingError()); return finished.promise; },
+        shutdown: async (destination) => {
+          await app?.acknowledgeRestart(destination);
+          stop("SIGTERM", new PipaRestartingError());
+          return finished.promise;
+        },
         onError: () => process.stderr.write("Pipa could not inspect restart requests.\n"),
       });
       await reportRestartReady(releaseLock.identity);
@@ -454,7 +456,6 @@ async function start(io) {
         await app.postRestartReady({
           channelId: process.env.PIPA_RESTART_CHANNEL_ID,
           ...(process.env.PIPA_RESTART_THREAD_TS ? { threadTs: process.env.PIPA_RESTART_THREAD_TS } : {}),
-          messageTs: process.env.PIPA_RESTART_MESSAGE_TS,
         }).catch(() => process.stderr.write("Pipa could not post restart readiness to Slack.\n"));
       }
     }

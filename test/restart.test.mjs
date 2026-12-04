@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { acquireInstanceLock, pipaPaths, writePrivateJson } from "../src/state.mjs";
-import { requestRestart, restartReactionTarget, restartStatus, startRestartWatcher, runRestartWorker, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
+import { requestRestart, restartStatus, startRestartWatcher, runRestartWorker, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
 
 async function fixture(t) {
   const home = await mkdtemp(path.join(os.tmpdir(), "pipa-restart-"));
@@ -23,12 +23,11 @@ test("concurrent requests join one immutable generation attempt", async (t) => {
   assert.equal(new Set(requests.map((request) => request.id)).size, 1);
   assert.equal(requests[0].generation, release.identity.generation);
   assert.equal((await restartStatus({ home })).state, "requested");
-  assert.equal(await restartReactionTarget(release.identity, home), undefined);
 });
 
 test("worker launch failure leaves original alive and saves a safe failure", async (t) => {
   const { home, release } = await fixture(t);
-  await requestRestart({ home });
+  await requestRestart({ home, destination: { channelId: "C123", threadTs: "123.456", messageTs: "124.567" } });
   let stopped = false;
   const watcher = startRestartWatcher({ home, identity: release.identity,
     shutdown: async () => { stopped = true; },
@@ -82,7 +81,6 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
   const { home, release } = await fixture(t);
   const request = await requestRestart({ home, destination: { channelId: "C123", threadTs: "123.456", messageTs: "124.567" } });
   assert.deepEqual(request.destination, { channelId: "C123", threadTs: "123.456", messageTs: "124.567" });
-  assert.deepEqual(await restartReactionTarget(release.identity, home), request.destination);
   const [worker, workerPeer] = peers();
   const [replacement, replacementPeer] = peers();
   replacement.pid = 4242;
@@ -91,9 +89,11 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
   let finished;
   let workers = 0;
   const environment = { PATH: "test", COMPOSIO_API_KEY: "integration-secret", OPENCODE_CONFIG: "private-config", PIPA_SLACK_BOT_TOKEN: "secret", Slack_Client_Secret: "secret", PIPA_HOME: "wrong",
-    PIPA_RESTART_CHANNEL_ID: "COLD", PIPA_RESTART_THREAD_TS: "999.999", PIPA_RESTART_MESSAGE_TS: "888.888" };
+    PIPA_RESTART_CHANNEL_ID: "COLD", PIPA_RESTART_THREAD_TS: "999.999" };
   const watcher = startRestartWatcher({ home, identity: release.identity, environment, limits,
-    shutdown: async () => {
+    shutdown: async (destination) => {
+      assert.deepEqual(destination, request.destination);
+      assert.equal((await restartStatus({ home })).phase, "cleanup");
       events.push("cleanup");
       await release();
       setTimeout(() => { originalRunning = false; events.push("original-exit"); }, 8);
@@ -118,7 +118,7 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
           assert.equal(options.env.PIPA_HOME, home);
           assert.equal(options.env.PIPA_RESTART_CHANNEL_ID, "C123");
           assert.equal(options.env.PIPA_RESTART_THREAD_TS, "123.456");
-          assert.equal(options.env.PIPA_RESTART_MESSAGE_TS, "124.567");
+          assert.equal(options.env.PIPA_RESTART_MESSAGE_TS, undefined);
           assert.equal(options.env.PIPA_SLACK_BOT_TOKEN, undefined);
           assert.equal(options.env.Slack_Client_Secret, undefined);
           assert.equal(options.env.COMPOSIO_API_KEY, "integration-secret");
@@ -128,7 +128,6 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
             await writePrivateJson(pipaPaths(home).lock, identity);
             assert.equal((await restartStatus({ home })).state, "running");
             await reportRestartReady(identity, { peer: replacementPeer, environment: options.env });
-            assert.equal((await restartStatus({ home })).state, "completed");
           })();
           return replacement;
         },
@@ -236,7 +235,7 @@ for (const failure of ["cleanup", "cleanup-timeout", "lock", "process", "identit
     await finished;
     const status = await restartStatus({ home });
     assert.equal(status.state, "failed");
-    assert.deepEqual(accepted, [], "a failed restart cannot authorize the replacement's Slack reactions or ready reply");
+    assert.deepEqual(accepted, [], "a failed replacement cannot post the ready reply");
     assert.doesNotMatch(JSON.stringify(status), /secret/);
     if (failure === "exit") assert.match(status.error, /Child exited/);
     if (failure === "ready-timeout") assert.match(status.error, /handoff timed out/);

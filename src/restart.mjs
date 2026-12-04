@@ -62,11 +62,6 @@ function validRequest(request, identity) {
     && (!request.destination || validRestartDestination(request.destination));
 }
 
-export async function restartReactionTarget(identity, home) {
-  const request = await readOptional(fileFor(homePath(home), identity.generation, "request"));
-  if (validRequest(request, identity) && request.destination?.messageTs) return request.destination;
-}
-
 // Generation is identity, not a grant: local execution keeps the existing local-user authority.
 export async function requestRestart({ home, now = Date.now, destination } = {}) {
   home = homePath(home);
@@ -176,7 +171,6 @@ function spawnOptions(home, environment) {
   delete env.PIPA_RESTART_ID;
   delete env.PIPA_RESTART_CHANNEL_ID;
   delete env.PIPA_RESTART_THREAD_TS;
-  delete env.PIPA_RESTART_MESSAGE_TS;
   return { detached: true, shell: false, stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: { ...env, PIPA_HOME: home }, windowsHide: true };
 }
@@ -216,7 +210,7 @@ export function startRestartWatcher({ home, identity, shutdown, spawn: spawnImpl
       phase = "cleanup";
       let timer;
       try {
-        await Promise.race([Promise.resolve().then(shutdown), new Promise((_, reject) => {
+        await Promise.race([Promise.resolve().then(() => shutdown(request.destination)), new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error("Cleanup timed out.")), timing.cleanupMs);
         })]);
       } finally { clearTimeout(timer); }
@@ -271,7 +265,6 @@ export async function runRestartWorker({ home, id, peer = process, spawn: spawnI
     if (request.destination) {
       options.env.PIPA_RESTART_CHANNEL_ID = request.destination.channelId;
       options.env.PIPA_RESTART_THREAD_TS = request.destination.threadTs ?? "";
-      options.env.PIPA_RESTART_MESSAGE_TS = request.destination.messageTs ?? "";
     }
     child = spawnImpl(process.execPath, [CLI, "start"], options);
     const ready = await receive(child, "ready", id, timing.readyMs);
@@ -281,9 +274,8 @@ export async function runRestartWorker({ home, id, peer = process, spawn: spawnI
       || child.exitCode != null || child.signalCode != null) {
       throw new Error("Replacement identity not confirmed.");
     }
-    // The accepted replacement can now send user-visible success.
-    await writePrivateJson(file, { ...statusRecord(id, "completed", "ready", Date.now()), replacement });
     await send(child, { type: "accepted", id }, timing.armMs);
+    await writePrivateJson(file, { ...statusRecord(id, "completed", "ready", Date.now()), replacement });
   } catch (error) {
     if (ownsStatus) await writePrivateJson(file, statusRecord(id, "failed", phase, Date.now(),
       `Restart ${phase} failed.${safeFailure(error)} Inspect Pipa before a manual start; a replacement may still be starting.`));

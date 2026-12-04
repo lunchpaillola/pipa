@@ -191,16 +191,10 @@ export async function startPipa(options = {}) {
   chat.onModalSubmit?.("pipa_custom", interactions.onCustomAnswer);
 
   const finishPendingReactions = async (conversationKey, currentMessage, emoji) => {
-    // A turn can finish before the restart watcher shuts this instance down.
-    const restartTarget = await options.restartReactionTarget?.().catch(() => undefined);
     const pending = pendingReactions.get(conversationKey) ?? [];
     if (pending.at(-1)?.message !== currentMessage) return;
     pendingReactions.delete(conversationKey);
-    const channelId = conversationKey.split(":")[1];
-    for (const entry of pending) {
-      if (restartTarget?.channelId === channelId && restartTarget.messageTs === entry.message.id) continue;
-      await finishReaction(entry.thread, entry.message, entry.message === currentMessage ? emoji : null);
-    }
+    for (const entry of pending) await finishReaction(entry.thread, entry.message, entry.message === currentMessage ? emoji : null);
   };
 
   function followCallbacks(thread, message, authorize) {
@@ -478,11 +472,20 @@ export async function startPipa(options = {}) {
       }
     },
     stop,
+    async acknowledgeRestart(destination) {
+      if (!destination?.messageTs) return;
+      const key = slackDestinationId(destination);
+      const pending = pendingReactions.get(key);
+      const index = pending?.findIndex((entry) => entry.message.id === destination.messageTs) ?? -1;
+      if (index === -1) return;
+      const [entry] = pending.splice(index, 1);
+      if (pending.length === 0) pendingReactions.delete(key);
+      await withTimeout(finishReaction(entry.thread, entry.message, "white_check_mark"), 2_000,
+        "Slack restart acknowledgment timed out.", options.signal).catch(() => undefined);
+    },
     async postRestartReady(destination) {
       assertRoutineDestinationAllowed(destination, config.allowedSlackChannelIds ?? []);
-      const thread = chat.thread(slackDestinationId(destination));
-      await finishReaction(thread, { id: destination.messageTs }, "white_check_mark");
-      return thread.post(`${config.botName} restarted and is ready.`);
+      return chat.thread(slackDestinationId(destination)).post(`${config.botName} restarted and is ready.`);
     },
     async shutdown() {
       options.signal?.removeEventListener("abort", cancelled);
