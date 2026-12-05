@@ -1,6 +1,6 @@
 # Pipa testing strategy
 
-This is the testing procedure for Pipa's OpenCode adapters. Use the checks below to verify changes and investigate compatibility. Manual native, migration, and live-client checks are not publication steps. To publish a merged version, follow [Releases](../CONTRIBUTING.md#releases). See [compatibility and operator transition](opencode-compatibility.md) for Linux/macOS native coverage; Windows native is `—` (not run), not a pass.
+This is the testing procedure for Pipa's OpenCode adapters. Use the checks below to verify changes and investigate compatibility. Manual native, migration, and live-client checks are not publication steps. To publish a merged version, follow [Releases](../CONTRIBUTING.md#releases). See [compatibility and operator transition](opencode-compatibility.md) for Linux/macOS native coverage; Windows native readiness is optional and outside release scope; an unrun check is not a pass.
 
 ## Three kinds of proof
 
@@ -32,7 +32,9 @@ Keep the default `npm test`/`npm run test:pack` lane free of downloaded engines 
 Real engines are not part of automatic PR CI. Maintainers can manually dispatch
 **OpenCode compatibility**, or run `npm run test:beta`, to check start, exact
 prompt/history, restart and stop on 1.19.0 and 2.2.5 in three modes. This labelled
-smoke is not full qualification; the broader matrix is also manual. See the
+smoke is not full qualification; the broader matrix is also manual. Select
+`windows_readiness` for Windows-only package and Managed 2.2.5 native smoke
+([dispatch instructions](../CONTRIBUTING.md#development)). See the
 [beta scope](opencode-compatibility.md#small-beta-smoke).
 
 Fixtures launch ordinary processes without a global spawn override or ownership

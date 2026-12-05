@@ -47,9 +47,15 @@ and `npm run test:beta -- --report=beta-smoke.json`: real 1.19.0 / 2.2.5 engines
 three modes, six cells and 24 applicable case observations per host, with scripted
 local provider/Chat fixtures and no credentials or paid-provider quota.
 The **OpenCode compatibility** workflow is manual-only. Its default runs this
-smoke on Linux and macOS (12 cells total); Windows native harness runs are outside
-the current release scope and shown as `—` (not run), not a passing result.
-Windows unit/package checks can be run locally on Windows.
+smoke on Linux and macOS (12 cells total). For an optional Windows-only readiness
+check, select `windows_readiness` in [Actions → OpenCode compatibility](https://github.com/lunchpaillola/pipa/actions/workflows/opencode-compatibility.yml),
+or run `gh workflow run opencode-compatibility.yml --ref YOUR_BRANCH -f windows_readiness=true`.
+The selected ref must contain the updated workflow; GitHub also requires the workflow
+file to exist on the default branch (this workflow already does). The checkbox may
+not appear in the default-branch UI until the change lands there. This check runs
+package smoke and native Managed 2.2.5 startup, restart and stop instead of the
+Linux/macOS matrix, even if `full_qualification` is also selected. Windows remains
+outside the release scope; an unrun or failed check is not a passing result.
 Select `full_qualification` or use
 `npm run test:engines -- --migration` for the broad matrix. Smoke covers basic
 startup, prompts/history, applicable restart and stop ownership. Richer files,

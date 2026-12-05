@@ -18,24 +18,3 @@ jobs:
           node --test --test-concurrency=1
           test/state.test.mjs test/slack-actions.test.mjs
           test/routines.test.mjs test/opencode-v2.test.mjs test/app.test.mjs
-
-  windows-dependency-smoke:
-    if: github.head_ref == 'fix/stu-963-runtime-dependencies'
-    permissions:
-      contents: read
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - id: install
-        run: npm ci
-      - run: npm run test:pack
-      - name: Verify native Managed startup, restart and stop
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run test:beta -- --pins=2.2.5 --modes=managed
