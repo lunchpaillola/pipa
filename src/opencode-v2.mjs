@@ -118,6 +118,7 @@ export function createV2Adapter(options) {
       if (entry.external) throw new Error("OpenCode request is already settled.");
       signal.throwIfAborted();
       const onResponse = observer.firstResponseWaiter || observer.initialInteractionsOnly ? undefined : observer.onResponse;
+      const routineWaiter = observer.initialInteractionsOnly && observer.firstResponseWaiter;
       entry.submitting = true;
       const native = { sessionID: request.sessionID, ...(kind === "form" ? { formID: request.id } : { requestID: request.id }) };
       try {
@@ -146,6 +147,7 @@ export function createV2Adapter(options) {
             else throw error;
           } else throw error;
         }
+        if (entry.external) return false;
         entry.accepted = true;
         // Native rejection/cancellation need not produce an idle event.
         if (decision.type === "stop" || decision.type === "reject" || decision.reply === "reject") {
@@ -153,7 +155,9 @@ export function createV2Adapter(options) {
             : kind === "permission" ? "Stopped after a permission was rejected." : "Stopped after a request was rejected.";
           if (decision.type === "stop") {
             try { await client.session.interrupt({ sessionID: request.sessionID, resume: false }, { signal }); }
-            finally { settleWaiters(observer, text); }
+            finally {
+              if (!routineWaiter || observer.firstResponseWaiter === routineWaiter) settleWaiters(observer, text);
+            }
           } else settleWaiters(observer, text);
           if (onResponse) queueResponse(observer, () => {
             if (observer.onResponse === onResponse) return onResponse(text, undefined, signal);
@@ -431,7 +435,10 @@ export function createV2Adapter(options) {
       };
       signal.addEventListener("abort", abort, { once: true });
       try {
-        observer = await Promise.race([follow(input, Boolean(input.onResponse), waiter), cancelled.promise]);
+        const attachment = follow(input, Boolean(input.onResponse), waiter);
+        const attaching = observers.get(input.sessionId);
+        if (waiter && attaching?.waiters.has(waiter)) observer = attaching;
+        observer = await Promise.race([attachment, cancelled.promise]);
         signal.throwIfAborted();
         const selected = input.model ?? (input.defaultEligible ? input.defaultModel : null);
         if (selected) await client.session.switchModel({ sessionID: input.sessionId, model: { providerID: selected.providerID, id: selected.modelID ?? selected.id, variant: selected.variant ?? "default" } }, { signal });

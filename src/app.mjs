@@ -130,7 +130,7 @@ export async function startPipa(options = {}) {
     let denied = false;
     async function authorizeInteraction() {
       try {
-        await authorize();
+        return await authorize();
       } catch (error) {
         if (!isDispatch || !delivering) {
           denied = error instanceof RoutineDeniedError;
@@ -171,7 +171,7 @@ export async function startPipa(options = {}) {
             thread: target,
             authorize: authorizeInteraction,
             ...(isDispatch && firstDelivery ? { resolveThread: interactionThread, reauthorizeSubmission: true } : {}),
-            loadAllowedUserIds: async () => (await (isDispatch ? loadCurrentConfig() : loadConfig(paths.config))).allowedSlackUserIds ?? [],
+            loadAllowedUserIds: async (current) => (isDispatch ? current : await loadConfig(paths.config)).allowedSlackUserIds ?? [],
           }, interaction);
         },
         onPermissionReplied: interactions.onPermissionReplied,
@@ -857,8 +857,8 @@ export function createPendingInteractions(allowedUserIds = []) {
   async function canRespond(entry, user) {
     let currentAllowedUserIds = allowedUserIds;
     try {
-      await entry.authorize?.();
-      if (entry.loadAllowedUserIds) currentAllowedUserIds = await entry.loadAllowedUserIds();
+      const current = await entry.authorize?.();
+      if (entry.loadAllowedUserIds) currentAllowedUserIds = await entry.loadAllowedUserIds(current);
     } catch {
       return false;
     }
@@ -913,8 +913,17 @@ async function postInteraction(thread, entry, resolveThread) {
   };
   await attachDetails();
   await entry.authorize?.();
-  destination ??= resolveThread?.();
-  if (destination?.then) destination = await destination;
+  if (resolveThread) {
+    let target = resolveThread();
+    if (target?.then) target = await target;
+    if (!target || entry.decision !== undefined) return;
+    if (destination && destination.id !== target.id) {
+      destination = target;
+      attached.clear();
+      await attachDetails();
+      await entry.authorize?.();
+    } else destination = target;
+  }
   if (!destination || entry.decision !== undefined) return;
   entry.threadId = destination.id;
   const [, channel, threadTs] = destination.id.split(":");

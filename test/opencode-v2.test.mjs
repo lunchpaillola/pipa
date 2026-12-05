@@ -212,19 +212,19 @@ test("a result waiter receives the first native response and the follower delive
 });
 
 test("routine follows native responses but retires old controls until Slack continues the session", async (t) => {
-  const lookup = Promise.withResolvers(), release = Promise.withResolvers();
-  let hold = false;
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let hold = false, lookup = false;
   const permission = { id: "per_routine_initial", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
   const form = { id: "frm_routine_later", sessionID: "ses_one", title: "Continue?", fields: [{ key: "ok", type: "string" }] };
   const f = await fixture(t, { onRequest: async ({ url, json }) => {
     if (hold && url.pathname === "/api/session/ses_one/permission") {
-      lookup.resolve();
+      lookup = true;
       await release.promise;
       json({ data: [permission] });
       return true;
     }
   } });
-  t.after(() => release.resolve());
   const initial = [], resumed = [], responses = [];
   const onResponse = async (text, id) => responses.push([text, id]);
   const first = f.adapter.execute(f.input("ses_one", {
@@ -239,7 +239,7 @@ test("routine follows native responses but retires old controls until Slack cont
   await until(() => initial.length);
   hold = true;
   const oldCard = initial[0].submit({ type: "reject" });
-  await lookup.promise;
+  await until(() => lookup);
   f.reply("ses_one", "msg_routine_first", "First routine result");
   assert.equal(await first, "First routine result");
   hold = false;
@@ -263,6 +263,87 @@ test("routine follows native responses but retires old controls until Slack cont
   await until(() => resumed.length === 2);
   assert.equal(initial.length, 1);
   assert.deepEqual(resumed.sort(), [form.id, permission.id]);
+});
+
+for (const boundary of ["form cancellation", "permission rejection", "interrupt"]) test(`routine control expiration prevents old ${boundary} side effects`, async (t) => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const form = { id: "frm_expiring", sessionID: "ses_one", title: "Continue?", fields: [{ key: "ok", type: "string" }] };
+  const permission = { id: "per_expiring", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  const usePermission = boundary === "permission rejection";
+  let held = false, card;
+  const f = await fixture(t, { onRequest: async ({ req, res, url, json }) => {
+    const matching = boundary === "interrupt" ? url.pathname.endsWith("/interrupt")
+      : usePermission ? url.pathname.endsWith("/per_expiring/reply")
+      : req.method === "DELETE" && url.pathname.endsWith("/frm_expiring");
+    if (!matching) return;
+    held = true;
+    await release.promise;
+    if (usePermission) f.permissions.splice(f.permissions.indexOf(permission), 1);
+    else if (boundary === "form cancellation") f.forms.splice(f.forms.indexOf(form), 1);
+    if (boundary === "interrupt") json({});
+    else { res.writeHead(204); res.end(); }
+    return true;
+  } });
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true, initialInteractionsOnly: true, onResponse() {},
+    onInteraction: async (item) => { card = item; return { type: "cancelled" }; },
+  }));
+  await until(() => f.requests.some((r) => r.path.endsWith("/prompt")));
+  if (usePermission) {
+    f.permissions.push(permission);
+    f.globalEvent("permission.asked", permission);
+  } else {
+    f.forms.push(form);
+    f.globalEvent("form.created", { form });
+  }
+  await until(() => card);
+  const submission = card.submit({ type: usePermission ? "reject" : "stop" });
+  await until(() => held);
+  f.reply("ses_one", "msg_expiring_first", "First routine result");
+  assert.equal(await first, "First routine result");
+  let nextResult;
+  const next = f.adapter.execute(f.input("ses_one", {
+    prompt: "Continue Slack session", waitForFirstResponse: true, onResponse() {},
+    onInteraction: async () => ({ type: "cancelled" }),
+  })).then((result) => { nextResult = result; return result; });
+  await until(() => f.requests.filter((r) => r.path.endsWith("/prompt")).length === 2);
+  release.resolve();
+  await submission;
+  await new Promise(setImmediate);
+  assert.equal(nextResult, undefined);
+  if (boundary !== "interrupt") assert.ok(!f.requests.some((r) => r.path.endsWith("/interrupt")));
+  f.reply("ses_one", "msg_expiring_next", "Continued result");
+  assert.equal(await next, "Continued result");
+});
+
+test("cancelled routine attachment clears its waiter before observer retirement", async (t) => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let held = false;
+  const f = await fixture(t, { onRequest: async ({ url, json }) => {
+    if (!held && url.pathname === "/api/session/ses_attaching") {
+      held = true;
+      await release.promise;
+      json({ data: { id: "ses_attaching", projectID: "proj_native", cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 1, updated: 2 }, location: { directory: process.cwd() }, model: { providerID: "native", id: "existing" } } });
+      return true;
+    }
+  } });
+  const controller = new AbortController();
+  const run = f.adapter.execute(f.input("ses_attaching", {
+    controller, waitForFirstResponse: true, initialInteractionsOnly: true,
+    onResponse() {}, onInteraction: async () => ({ type: "cancelled" }),
+  }));
+  const cancelled = assert.rejects(run, /cancel attachment/u);
+  await until(() => held);
+  controller.abort(new Error("cancel attachment"));
+  await cancelled;
+  await f.adapter.retireRoutineObserver("ses_attaching");
+  release.resolve();
+  // Reattaching should perform a fresh lookup; the cancelled waiter must not still own its observer.
+  await f.adapter.execute(f.input("ses_attaching", { onResponse() {}, onInteraction: async () => ({ type: "cancelled" }) }));
+  assert.equal(f.requests.filter((r) => r.path === "/api/session/ses_attaching").length, 3);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/prompt")).length, 1);
 });
 
 test("retiring a replaced routine observer stops local reads without interrupting native sessions", async (t) => {
@@ -311,12 +392,12 @@ test("retiring a routine with a cancelled queued card does not wait for another 
   try {
     const ordinary = standalone("ordinary");
     await until(() => cards.length === 1);
-    const queued = Promise.withResolvers();
+    let queued = false;
     const first = f.adapter.execute(f.input("ses_old_routine", {
       waitForFirstResponse: true, initialInteractionsOnly: true, onResponse() {},
       onInteraction: (interaction) => {
         const handler = registry.onInteraction({ thread }, interaction);
-        queued.resolve();
+        queued = true;
         return handler;
       },
     }));
@@ -324,7 +405,7 @@ test("retiring a routine with a cancelled queued card does not wait for another 
     const permission = { id: "per_queued_routine", sessionID: "ses_old_routine", action: "bash", resources: ["pwd"] };
     f.permissions.push(permission);
     f.globalEvent("permission.asked", permission);
-    await queued.promise;
+    await until(() => queued);
     const following = standalone("following");
     f.reply("ses_old_routine", "msg_old_routine", "First result");
     assert.equal(await first, "First result");
@@ -1162,12 +1243,13 @@ test("dispatch permission rejection returns once and keeps the later-response fo
 });
 
 test("dispatch rechecks responder authorization after native pending lookup", async (t) => {
-  const checked = Promise.withResolvers(), release = Promise.withResolvers();
-  let hold = false, allowed = true, interaction;
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let hold = false, checked = false, allowed = true, interaction;
   const permission = { id: "per_dispatch_guard", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
   const f = await fixture(t, { onRequest: async ({ url, json }) => {
     if (hold && url.pathname === "/api/session/ses_one/permission") {
-      checked.resolve();
+      checked = true;
       await release.promise;
       json({ data: [permission] });
       return true;
@@ -1182,7 +1264,7 @@ test("dispatch rechecks responder authorization after native pending lookup", as
   await until(() => interaction);
   hold = true;
   const submission = interaction.submit({ type: "reply", reply: "once" }, () => allowed);
-  await checked.promise;
+  await until(() => checked);
   allowed = hold = false;
   release.resolve();
   assert.equal(await submission, false);

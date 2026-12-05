@@ -2521,11 +2521,12 @@ test("dispatch moves unsent controls to the bound root before files finish and k
   const uploading = Promise.withResolvers();
   const uploaded = Promise.withResolvers();
   const cards = [], posts = [], updated = [], decisions = [];
-  let action, aborted = 0;
+  let action, aborted = 0, policyReads = 0;
   const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] };
   const signal = new AbortController();
   const app = await startPipa({
     config,
+    loadCurrentConfig: async () => { policyReads++; return config; },
     chat: {
       onNewMention() {}, onSubscribedMessage() {}, onAction(handler) { action = handler; },
       async initialize() {}, async shutdown() {},
@@ -2599,6 +2600,58 @@ test("dispatch moves unsent controls to the bound root before files finish and k
   uploaded.resolve();
   assert.equal((await done)[0].status, "succeeded");
   assert.deepEqual(decisions, [["first", "once"], ["bound", "once"], ["queued", "once"]]);
+  const snapshot = permission("snapshot");
+  await waitFor(() => cards.length === 4);
+  const before = policyReads;
+  await answer(cards[3], root);
+  await snapshot;
+  assert.equal(policyReads - before, 3, "the action, native submission and acknowledgement each use one authorization read");
+});
+
+test("dispatch moves unsent forms and their details after a held upload", async (t) => {
+  const started = Promise.withResolvers(), result = Promise.withResolvers(), release = Promise.withResolvers();
+  let uploading = false;
+  const cards = [], uploads = [];
+  const controller = new AbortController();
+  const app = await startPipa({
+    config: { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
+    chat: {
+      onNewMention() {}, onSubscribedMessage() {}, async initialize() {}, async shutdown() {},
+      thread(id) {
+        const thread = slackInteractionThread({ id, posted: cards });
+        thread.post = async (value) => {
+          if (value.files) {
+            uploads.push(id);
+            if (id === "slack:C1:") { uploading = true; await release.promise; }
+          }
+          return { id: "101.000001" };
+        };
+        return thread;
+      },
+    },
+    checkSlackToken: async () => ({}),
+    sessionStore: { keys: () => [], get: () => null, set: async () => {} },
+    executor: {
+      capabilities: { backgroundResponses: true },
+      stopAll() { controller.abort(); },
+      async runTurn(input) { await input.onSession("ses_dispatch"); started.resolve(input); return result.promise; },
+    },
+  });
+  t.after(async () => { result.resolve({ sessionId: "ses_dispatch", text: "finished" }); release.resolve(); await app.shutdown(); });
+  const done = app.dispatch([{ channel: "C1", prompt: "dispatch" }]);
+  const input = await started.promise;
+  const form = input.onInteraction({
+    type: "form", sessionId: "ses_dispatch", signal: controller.signal, submit: async () => {},
+    request: { id: "form", title: "Details", fields: [{ key: "link", type: "external", url: `https://example.com/?state=${"x".repeat(3100)}` }] },
+  });
+  void form.catch(() => {});
+  await waitFor(() => uploading);
+  result.resolve({ sessionId: "ses_dispatch", text: "finished" });
+  assert.equal((await done)[0].status, "succeeded");
+  release.resolve();
+  await waitFor(() => cards.length === 1);
+  assert.deepEqual(uploads, ["slack:C1:", "slack:C1:101.000001"]);
+  assert.equal(cards[0].thread_ts, "101.000001");
 });
 
 test("local dispatch uses the routine destination policy and reports delivery failure without rerunning", async (t) => {
