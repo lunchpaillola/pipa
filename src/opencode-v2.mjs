@@ -36,8 +36,17 @@ export function createV2Adapter(options) {
     return { models };
   }
 
-  function settleWaiters(observer, value, error) {
+  function finishFirstResponse(observer) {
+    if (observer.firstResponseWaiter && observer.initialInteractionsOnly) {
+      observer.interactionRevision++;
+      for (const entry of observer.interactions.values()) settle(entry);
+      observer.interactions.clear();
+    }
     observer.firstResponseWaiter = undefined;
+  }
+
+  function settleWaiters(observer, value, error) {
+    finishFirstResponse(observer);
     for (const waiter of observer.waiters) {
       if (error) waiter.reject(error);
       else waiter.resolve(value);
@@ -89,7 +98,8 @@ export function createV2Adapter(options) {
     const signal = observer.controller.signal;
     const revision = observer.interactionRevision;
     const key = `${kind}:${request.sessionID}:${request.id}`;
-    if (!observer.onInteraction || observer.interactions.has(key) || !await belongs(observer, request.sessionID)) return;
+    if (!observer.onInteraction || (observer.initialInteractionsOnly && !observer.firstResponseWaiter)
+      || observer.interactions.has(key) || !await belongs(observer, request.sessionID)) return;
     if (observer.interactions.has(key) || signal.aborted || revision !== observer.interactionRevision) return;
     let tool;
     if (kind === "permission" && request.source?.type === "tool") {
@@ -107,12 +117,15 @@ export function createV2Adapter(options) {
       if (entry.accepted) return;
       if (entry.external) throw new Error("OpenCode request is already settled.");
       signal.throwIfAborted();
-      const onResponse = observer.firstResponseWaiter ? undefined : observer.onResponse;
+      const onResponse = observer.firstResponseWaiter || observer.initialInteractionsOnly ? undefined : observer.onResponse;
       entry.submitting = true;
       const native = { sessionID: request.sessionID, ...(kind === "form" ? { formID: request.id } : { requestID: request.id }) };
       try {
-        if (!await pending(observer, entry)) { settle(entry); throw new Error("OpenCode request is already settled."); }
+        const stillPending = await pending(observer, entry);
+        if (entry.external) return false;
+        if (!stillPending) { settle(entry); throw new Error("OpenCode request is already settled."); }
         if (authorize && !await authorize()) return false;
+        if (entry.external) return false;
         signal.throwIfAborted();
         try {
           if (kind === "permission") {
@@ -353,6 +366,7 @@ export function createV2Adapter(options) {
       if (input.waitForFirstResponse) observer.firstResponseWaiter = waiter;
     }
     observer.persistent ||= persistent;
+    if (input.onInteraction !== undefined) observer.initialInteractionsOnly = input.initialInteractionsOnly;
     for (const key of ["onResponse", "onError", "onInteraction", "onPermissionReplied", "onPermissionsReconciled"]) if (input[key] !== undefined) observer[key] = input[key];
     try {
       await observer.registration;
@@ -450,7 +464,7 @@ export function createV2Adapter(options) {
         controllers.delete(input.controller);
         signal.removeEventListener("abort", abort);
         if (waiter) observer?.waiters.delete(waiter);
-        if (observer?.firstResponseWaiter === waiter && waiter) observer.firstResponseWaiter = undefined;
+        if (observer?.firstResponseWaiter === waiter && waiter) finishFirstResponse(observer);
         if (observer && !observer.persistent && !observer.waiters.size) detach(observer);
       }
     },

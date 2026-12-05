@@ -2761,7 +2761,7 @@ test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies t
   assert.deepEqual(warnings, []);
 });
 
-test("routine scheduler uses an exact destination and binds replies to its fresh session", async () => {
+for (const [backgroundResponses, threadTs] of [[false, null], [true, null], [true, "321.000001"]]) test(`routine scheduler uses an exact destination and binds replies to its fresh session (${backgroundResponses ? "v2" : "v1"}, ${threadTs ? "thread" : "channel"})`, async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-app-"));
   const paths = pipaPaths(home);
   let now = "2026-08-29T12:00:00.000Z";
@@ -2776,7 +2776,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
     prompt: "  exact $(prompt)\n",
     schedule: { type: "once", at: "2026-08-29T13:00:00Z" },
     timezone: "UTC",
-    destination: { channelId: "C123", threadTs: null },
+    destination: { channelId: "C123", threadTs },
   }, now);
   await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
   let intervalTick;
@@ -2799,6 +2799,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
         subscribe: async () => subscriptions.push(id),
         post: async (payload) => {
           posts.push({ id, payload });
+          if (payload.markdown === "a".repeat(3400)) await writePrivateJson(paths.config, { ...config, allowedSlackChannelIds: ["C999"] });
           return { id: id === "slack:C123:" ? "456.789" : "reply" };
         },
       };
@@ -2819,6 +2820,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
     },
     chat,
     executor: {
+      capabilities: { backgroundResponses },
       async runTurn(input) {
         calls.push(input);
         input.onSession("ses_routine");
@@ -2835,8 +2837,13 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
     },
   });
   const replacementWorkspace = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-reconfigured-"));
+  t.after(async () => {
+    await app.shutdown();
+    await Promise.all([home, replacementWorkspace].map((dir) => rm(dir, { recursive: true, force: true })));
+  });
   const modelB = { providerID: "fireworks-ai", modelID: "model-b" };
-  await writePrivateJson(paths.config, { ...config, workingDirectory: replacementWorkspace, defaultModel: modelB });
+  const changedConfig = { ...config, workingDirectory: replacementWorkspace, defaultModel: modelB };
+  await writePrivateJson(paths.config, changedConfig);
   now = "2026-08-29T13:00:00.000Z";
   intervalTick();
   await scheduler.drain();
@@ -2848,11 +2855,33 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
   assert.deepEqual(calls[0].model, { providerID: "openai", modelID: "model-a" });
   assert.equal(calls[0].workingDirectory, home);
   assert.equal(calls[0].contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID, "C123");
-  assert.equal(calls[0].contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS, "");
-  const conversationKey = "slack:C123:456.789";
+  assert.equal(calls[0].contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS, threadTs ?? "");
+  const conversationKey = `slack:C123:${threadTs ?? "456.789"}`;
   assert.equal(sessions.get(conversationKey), "ses_routine");
   assert.deepEqual(subscriptions, [conversationKey]);
-  assert.ok((await readFile(paths.routines, "utf8")).includes('"completed"'));
+  const completed = await readFile(paths.routines, "utf8");
+  assert.equal(JSON.parse(completed).routines[0].status, "completed");
+  const expected = [{ id: `slack:C123:${threadTs ?? ""}`, payload: { markdown: "finished", files } }];
+  if (backgroundResponses) {
+    assert.equal(calls[0].waitForFirstResponse, true);
+    assert.equal(calls[0].onError, undefined);
+    const observerSignal = new AbortController().signal;
+    await calls[0].onResponse({ text: "Native later result" }, observerSignal);
+    expected.push({ id: conversationKey, payload: { markdown: "Native later result" } });
+    assert.deepEqual(posts, expected);
+    assert.equal(await readFile(paths.routines, "utf8"), completed);
+    await calls[0].onResponse({ text: `${"a".repeat(3400)}\n${"b".repeat(3400)}` }, observerSignal);
+    expected.push({ id: conversationKey, payload: { markdown: "a".repeat(3400) } });
+    await calls[0].onResponse({ text: "Denied destination" }, observerSignal);
+    await writePrivateJson(paths.config, changedConfig);
+    if (threadTs) {
+      sessions.set(conversationKey, "ses_newer");
+      await calls[0].onResponse({ text: "No longer this session's thread" }, observerSignal);
+      sessions.set(conversationKey, "ses_routine");
+    }
+    assert.deepEqual(posts, expected);
+    assert.equal(calls.length, 1);
+  } else assert.equal(calls[0].onResponse, undefined);
 
   const replyThread = chat.thread(conversationKey);
   await handlers.subscribed(replyThread, {
@@ -2863,11 +2892,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
   assert.equal(calls[1].sessionId, "ses_routine");
   assert.deepEqual(calls[1].defaultModel, modelB);
   assert.equal(Object.hasOwn(calls[1], "model"), false, "routine replies retain their session model rather than forcing the new default");
-  assert.deepEqual(posts, [
-    { id: "slack:C123:", payload: { markdown: "finished", files } },
-    { id: conversationKey, payload: { markdown: "continued" } },
-  ]);
-  await app.shutdown();
+  assert.deepEqual(posts, [...expected, { id: conversationKey, payload: { markdown: "continued" } }]);
 });
 
 test("routine scheduler distinguishes unavailable config from a disallowed destination", async () => {

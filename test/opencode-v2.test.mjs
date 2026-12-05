@@ -211,6 +211,60 @@ test("a result waiter receives the first native response and the follower delive
   assert.equal(f.requests.filter((request) => request.path.endsWith("/prompt")).length, 1);
 });
 
+test("routine follows native responses but retires old controls until Slack continues the session", async (t) => {
+  const lookup = Promise.withResolvers(), release = Promise.withResolvers();
+  let hold = false;
+  const permission = { id: "per_routine_initial", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  const form = { id: "frm_routine_later", sessionID: "ses_one", title: "Continue?", fields: [{ key: "ok", type: "string" }] };
+  const f = await fixture(t, { onRequest: async ({ url, json }) => {
+    if (hold && url.pathname === "/api/session/ses_one/permission") {
+      lookup.resolve();
+      await release.promise;
+      json({ data: [permission] });
+      return true;
+    }
+  } });
+  t.after(() => release.resolve());
+  const initial = [], resumed = [], responses = [];
+  const onResponse = async (text, id) => responses.push([text, id]);
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    initialInteractionsOnly: true,
+    onInteraction: async (item) => { initial.push(item); return { type: "cancelled" }; },
+    onResponse,
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => initial.length);
+  hold = true;
+  const oldCard = initial[0].submit({ type: "reject" });
+  await lookup.promise;
+  f.reply("ses_one", "msg_routine_first", "First routine result");
+  assert.equal(await first, "First routine result");
+  hold = false;
+  release.resolve();
+  assert.equal(await oldCard, false);
+  await initial[0].settled;
+  f.forms.push(form);
+  f.globalEvent("form.created", { form });
+  f.reply("ses_one", "msg_routine_later", "Later native result");
+  f.reply("ses_one", "msg_routine_later", "Later native result");
+  f.reply("ses_one", "msg_routine_end", "Last native result");
+  await until(() => responses.length === 2);
+  assert.deepEqual(responses, [["Later native result", "msg_routine_later"], ["Last native result", "msg_routine_end"]]);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/prompt")).length, 1);
+  assert.ok(!f.requests.some((r) => r.path.endsWith("/per_routine_initial/reply")));
+  await f.adapter.execute(f.input("ses_one", {
+    prompt: "Slack follows up",
+    onInteraction: async (item) => { resumed.push(item.request.id); return { type: "cancelled" }; },
+    onResponse,
+  }));
+  await until(() => resumed.length === 2);
+  assert.equal(initial.length, 1);
+  assert.deepEqual(resumed.sort(), [form.id, permission.id]);
+});
+
 test("native session creation accepts returned identity without a directory-spelling veto", async (t) => {
   const f = await fixture(t, { onRequest: ({ req, url, json }) => {
     if (url.pathname !== "/api/session" || req.method !== "POST") return;

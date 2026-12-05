@@ -113,16 +113,17 @@ export async function startPipa(options = {}) {
     const { channelId, threadTs } = task.destination;
     const thread = chat.thread(slackDestinationId(task.destination));
     const model = task.model ?? authorization?.defaultModel;
-    const firstDelivery = isDispatch && executor.capabilities?.backgroundResponses ? Promise.withResolvers() : null;
+    const firstDelivery = executor.capabilities?.backgroundResponses ? Promise.withResolvers() : null;
     let delivering = false;
     let linkedThread;
     async function forwardUpdate(update, followSignal) {
       const resultThread = await firstDelivery.promise;
       if (!resultThread) return;
       await postResult(resultThread, update, followSignal, undefined, async () => {
-        if (signal.aborted || followSignal.aborted) return false;
-        try { await authorize(); } catch { return false; }
-        return !signal.aborted && !followSignal.aborted;
+        if (!accepting || signal.aborted || followSignal.aborted) return false;
+        try { await authorize(true); } catch { return false; }
+        return !signal.aborted && !followSignal.aborted
+          && (isDispatch || sessionStore.get(resultThread.id) === result.sessionId);
       });
     }
     let denied = false;
@@ -138,7 +139,7 @@ export async function startPipa(options = {}) {
       }
     }
     function interactionThread() {
-      if (!firstDelivery || !delivering) return thread;
+      if (!isDispatch || !firstDelivery || !delivering) return thread;
       return linkedThread ?? firstDelivery.promise.then(async (target) => {
         if (target) await authorizeInteraction();
         return target;
@@ -165,7 +166,7 @@ export async function startPipa(options = {}) {
           return interactions.onInteraction({
             thread: target,
             authorize: authorizeInteraction,
-            ...(firstDelivery ? { resolveThread: interactionThread, reauthorizeSubmission: true } : {}),
+            ...(isDispatch && firstDelivery ? { resolveThread: interactionThread, reauthorizeSubmission: true } : {}),
             loadAllowedUserIds: async () => (await (isDispatch ? loadCurrentConfig() : loadConfig(paths.config))).allowedSlackUserIds ?? [],
           }, interaction);
         },
@@ -174,7 +175,9 @@ export async function startPipa(options = {}) {
         ...(firstDelivery ? {
           waitForFirstResponse: true,
           onResponse: forwardUpdate,
-          onError: (error, followSignal) => forwardUpdate({ text: `${config.botName} failed: ${safeError(error)}` }, followSignal),
+          ...(isDispatch
+            ? { onError: (error, followSignal) => forwardUpdate({ text: `${config.botName} failed: ${safeError(error)}` }, followSignal) }
+            : { initialInteractionsOnly: true }),
         } : {}),
       });
     } catch (error) {
@@ -256,9 +259,10 @@ export async function startPipa(options = {}) {
     now: options.routineNow,
     abortTurn: executor.abortTurn,
     onError: () => process.stderr.write("Pipa routine reconciliation failed.\n"),
-    execute: (snapshot, run) => runAndDeliver(snapshot, { ...run, authorize: async () => {
+    execute: (snapshot, run) => runAndDeliver(snapshot, { ...run, authorize: async (following) => {
       const current = (await loadRoutineState(paths.routines)).routines.find((routine) => routine.id === snapshot.id);
-      if (!current || (snapshot.status === "active" && current.status !== "active")) throw new PipaStoppedError();
+      if (!current || (snapshot.status === "active" && current.status !== "active"
+        && !(following && current.status === "completed"))) throw new PipaStoppedError();
       authorizeDestination(snapshot.destination, await loadConfig(paths.config));
     } }),
   }) : null;
@@ -864,7 +868,8 @@ async function postInteraction(thread, entry, resolveThread) {
     const question = currentQuestion(entry);
     if (!question.details || attached.has(entry.questionIndex)) { entry.detailsError = undefined; return; }
     await entry.authorize?.();
-    destination ??= await resolveThread?.();
+    destination ??= resolveThread?.();
+    if (destination?.then) destination = await destination;
     if (!destination || entry.decision !== undefined) return;
     try {
       await destination.post({ markdown: "Full form details. Use the controls in this thread to answer or dismiss.", files: [{ filename: "form-details.txt", data: Buffer.from(question.details) }] });
@@ -876,7 +881,8 @@ async function postInteraction(thread, entry, resolveThread) {
   };
   await attachDetails();
   await entry.authorize?.();
-  destination ??= await resolveThread?.();
+  destination ??= resolveThread?.();
+  if (destination?.then) destination = await destination;
   if (!destination || entry.decision !== undefined) return;
   entry.threadId = destination.id;
   const [, channel, threadTs] = destination.id.split(":");
