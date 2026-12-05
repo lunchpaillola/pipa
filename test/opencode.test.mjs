@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { abortable } from "../src/opencode-abort.mjs";
 import {
   cleanChildEnvironment,
   checkOpenCodeConnection,
@@ -267,7 +268,7 @@ for (const major of [1, 2]) test(`v${major} discovery waits for readiness before
   t.after(() => executor.stopAll());
   t.after(() => release.resolve());
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const outcome = executor.listModels("/work").then((value) => ({ value }), (error) => ({ error }));
+  const outcome = executor.listModels({ workingDirectory: "/work" }).then((value) => ({ value }), (error) => ({ error }));
   await requested.promise;
   t.mock.timers.tick(30_001);
   await new Promise(setImmediate);
@@ -280,7 +281,7 @@ for (const major of [1, 2]) test(`v${major} discovery waits for readiness before
     t.mock.timers.tick(1);
     assert.match((await outcome).error.message, /Model discovery timed out/u);
     assert.equal(discoverySignal.aborted, true);
-  } else assert.deepEqual((await outcome).value, []);
+  } else assert.deepEqual((await outcome).value, { models: [] });
   t.mock.timers.reset();
 });
 
@@ -301,6 +302,14 @@ test("a turn can be cancelled while unbounded readiness is pending, and stopAll 
   await cancelled;
   executor.stopAll();
   assert.equal(probeSignal.aborted, true);
+});
+
+test("an already-aborted wait preserves the abort reason and observes a late failure", async () => {
+  const reason = new Error("cancelled");
+  const operation = Promise.withResolvers();
+  await assert.rejects(abortable(operation.promise, AbortSignal.abort(reason)), (error) => error === reason);
+  operation.reject(new Error("operation failed after cancellation"));
+  await new Promise(setImmediate);
 });
 
 for (const method of ["switchModel", "listModels", "runTurn"]) test(`cancelled ${method} observes a readiness failure without an unhandled rejection`, async (t) => {
@@ -705,12 +714,12 @@ test("model discovery can finish after Slack's acknowledgment deadline", async (
   } });
   t.after(() => { response.resolve(Response.json({ providers: [] })); executor.stopAll(); });
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const discovery = executor.listModels("/workspace");
+  const discovery = executor.listModels({ workingDirectory: "/workspace" });
   const signal = await reading.promise;
   t.mock.timers.tick(3_001);
   assert.equal(signal.aborted, false);
   response.resolve(Response.json({ providers: [{ id: "openai", models: { a: { id: "a", name: "A" } } }] }));
-  assert.deepEqual(await discovery, [{ providerID: "openai", modelID: "a", name: "A" }]);
+  assert.deepEqual(await discovery, { models: [{ providerID: "openai", id: "a", name: "A" }] });
 });
 
 test("configured model discovery uses authenticated workspace HTTP without inference", async (t) => {
@@ -721,17 +730,17 @@ test("configured model discovery uses authenticated workspace HTTP without infer
       assert.equal(init.headers.authorization, `Basic ${Buffer.from("pipa:secret").toString("base64")}`);
       return Response.json({ providers: [{ id: "openai", models: { a: { id: "a", name: "A", secret: "never returned" } } }], default: {} });
     } });
-  assert.deepEqual(await executor.listModels("/workspace"), [{ providerID: "openai", modelID: "a", name: "A" }]);
+  assert.deepEqual(await executor.listModels({ workingDirectory: "/workspace" }), { models: [{ providerID: "openai", id: "a", name: "A" }] });
   assert.deepEqual(calls, ["http://localhost:5555/config/providers?directory=%2Fworkspace"]);
   const broken = createOpenCodeExecutor({ baseUrl: "http://localhost:5555", fetch: async () => Response.json({ nope: true }) });
-  await assert.rejects(broken.listModels("/work"), /invalid model catalog/u);
+  await assert.rejects(broken.listModels({ workingDirectory: "/work" }), /invalid model catalog/u);
   const reading = Promise.withResolvers();
   const stalled = createOpenCodeExecutor({ baseUrl: "http://localhost:5555", fetch: async (_url, { signal }) => {
     reading.resolve(signal);
     return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
   } });
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const discovery = stalled.listModels("/work");
+  const discovery = stalled.listModels({ workingDirectory: "/work" });
   const rejected = assert.rejects(discovery, /timed out/u);
   const signal = await reading.promise;
   t.mock.timers.tick(29_999);

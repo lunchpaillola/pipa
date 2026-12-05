@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, realpath, rm, writeFile } from "nod
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { abortable } from "./opencode-abort.mjs";
 import { createV1Adapter } from "./opencode-v1.mjs";
 import { createV2Adapter } from "./opencode-v2.mjs";
 import { normalizeModel } from "./state.mjs";
@@ -309,9 +310,7 @@ export function createOpenCodeExecutor(options = {}) {
     get capabilities() { return capabilities; },
     ready,
     runTurn,
-    async listModels(input = {}) {
-      const flat = typeof input === "string";
-      const { workingDirectory, signal } = flat ? { workingDirectory: input } : input;
+    async listModels({ workingDirectory, signal } = {}) {
       if (stopReason) throw stopReason;
       const controller = new AbortController();
       const abort = () => controller.abort(signal.reason);
@@ -325,7 +324,7 @@ export function createOpenCodeExecutor(options = {}) {
         if (!capabilities.backgroundResponses) timer = setTimeout(() => controller.abort(new Error("Model discovery timed out.")), 30_000);
         const catalog = await abortable(adapter.listModels(workingDirectory, controller.signal), controller.signal);
         controller.signal.throwIfAborted();
-        return flat ? catalog.models.map((model) => ({ providerID: model.providerID, modelID: model.id, name: model.name })) : catalog;
+        return catalog;
       } finally {
         clearTimeout(timer);
         controller.abort();
@@ -792,22 +791,6 @@ function delay(delayMs, signal) {
     const abort = () => settle(reject, signal.reason);
     const timer = setTimeout(() => settle(resolve), delayMs);
     signal?.addEventListener("abort", abort, { once: true });
-  });
-}
-
-function abortable(operation, signal) {
-  if (signal.aborted) {
-    void Promise.resolve(operation).catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  return new Promise((resolve, reject) => {
-    const settle = (callback, value) => {
-      signal.removeEventListener("abort", abort);
-      callback(value);
-    };
-    const abort = () => settle(reject, signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(operation).then((value) => settle(resolve, value), (error) => settle(reject, error));
   });
 }
 
