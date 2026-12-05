@@ -195,6 +195,22 @@ test("native events deliver initial and later background responses after admissi
   assert.equal(f.requests.find((r) => r.path.endsWith("/prompt")).body.text, "exact prompt");
 });
 
+test("a result waiter receives the first native response and the follower delivers only later responses", async (t) => {
+  const f = await fixture(t);
+  const later = [];
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    onResponse: async (text) => later.push(text),
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  f.reply("ses_one", "msg_first", "First result");
+  f.reply("ses_one", "msg_later", "Later update");
+  assert.equal(await first, "First result");
+  await until(() => later.length === 1);
+  assert.deepEqual(later, ["Later update"]);
+  assert.equal(f.requests.filter((request) => request.path.endsWith("/prompt")).length, 1);
+});
+
 test("native session creation accepts returned identity without a directory-spelling veto", async (t) => {
   const f = await fixture(t, { onRequest: ({ req, url, json }) => {
     if (url.pathname !== "/api/session" || req.method !== "POST") return;
@@ -988,6 +1004,27 @@ test("explicit permission rejection settles a background turn without a native i
   await until(() => responses.length);
   assert.deepEqual(responses, ["Stopped after a permission was rejected."]);
   assert.equal(f.requests.filter((r) => r.path.endsWith("/per_background_reject/reply")).length, 1);
+});
+
+test("dispatch permission rejection returns once and keeps the later-response follower", async (t) => {
+  const f = await fixture(t);
+  const responses = [];
+  let interaction;
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    onInteraction: async (item) => { interaction = item; return { type: "cancelled" }; },
+    onResponse: async (text) => { responses.push(text); },
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  const permission = { id: "per_dispatch_reject", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => interaction);
+  await interaction.submit({ type: "reject" });
+  assert.equal(await first, "Stopped after a permission was rejected.");
+  f.reply("ses_one", "msg_later", "Later update");
+  await until(() => responses.includes("Later update"));
+  assert.deepEqual(responses, ["Later update"]);
 });
 
 test("question dismissal interrupts and settles a background turn without a reply", async (t) => {

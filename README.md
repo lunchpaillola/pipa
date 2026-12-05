@@ -275,25 +275,39 @@ Wait for readiness, then try the registered model command. The absence of a star
 
 To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTING.md](CONTRIBUTING.md). Never start a second Socket listener with a running installation's credentials.
 
-### Dispatch tasks in parallel from Slack
+### Dispatch tasks in parallel
 
-Mention your bot and send `dispatch:` followed by a JSON list. Give each task a
-Slack channel ID and a standalone prompt. Paste the list as inline code or a
-Slack code block so the editor preserves straight quotes. Use channel IDs rather than
-`#channel` mentions. For example:
+Ask your bot to dispatch the approved tasks and specify where the results should
+go. The agent calls `pipa dispatch --file tasks.json` on the Pipa host, using the
+running local Socket profile. The batch file can be up to 1 MiB. Each task
+is a standalone prompt and Slack channel:
+
+```json
+[
+  {"channel":"C123","prompt":"Check the release notes"},
+  {"channel":"C456","prompt":"Draft a test checklist"}
+]
+```
+
+Each task starts its own OpenCode session in the profile's working directory,
+just like a routine. Each result starts a new thread in the chosen channel;
+later OpenCode v2 responses go to that thread, and replies continue the session.
+The command returns per-task outcomes and
+any result links after the batch finishes; a
+delivery failure does not retry execution. Access to the local profile grants
+the same local OpenCode authority as running a routine.
+
+You can still send a manual batch in Slack using a bot mention and inline code or
+a code block. The manual command uses the profile's working directory:
 
 ```text
 @Pipa dispatch: [{"channel":"C123","prompt":"Check the release notes"},{"channel":"C456","prompt":"Draft a test checklist"}]
 ```
 
-Each destination must be on the profile's channel allowlist. The bot needs
-`channels:read` for public destinations or `groups:read` for private ones, plus
-permission to post there. Pipa skips a task if it can't verify the channel or
-open the thread. Pipa starts each
-task in a new thread and replies to your request with links and any launch
-failures, without waiting for the results. Reply in a task's thread to continue
-that session, mentioning the bot again if mention-only mode is enabled. Only the
-explicit `dispatch:` command starts a batch; asking about possible tasks does not.
+As with routines, a configured channel allowlist restricts destinations; an
+empty list adds no filter. Slack applies the bot's normal posting permissions
+when Pipa delivers the result. Reply to a result to continue the session,
+mentioning the bot again if mention-only mode is enabled.
 
 ### Routines
 
