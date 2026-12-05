@@ -2874,6 +2874,13 @@ for (const [backgroundResponses, threadTs] of [[false, null], [true, null], [tru
     expected.push({ id: conversationKey, payload: { markdown: "a".repeat(3400) } });
     await calls[0].onResponse({ text: "Denied destination" }, observerSignal);
     await writePrivateJson(paths.config, changedConfig);
+    const inactive = JSON.parse(completed);
+    inactive.routines[0].status = "inactive";
+    await writePrivateJson(paths.routines, inactive);
+    await calls[0].onResponse({ text: "Deactivated routine" }, observerSignal);
+    await writePrivateJson(paths.routines, { version: 1, routines: [] });
+    await calls[0].onResponse({ text: "Deleted routine" }, observerSignal);
+    await writeFile(paths.routines, completed);
     if (threadTs) {
       sessions.set(conversationKey, "ses_newer");
       await calls[0].onResponse({ text: "No longer this session's thread" }, observerSignal);
