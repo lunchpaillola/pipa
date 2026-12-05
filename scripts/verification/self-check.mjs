@@ -223,7 +223,8 @@ test("Managed readiness failure reports only the last safe stage and survives fa
   let observations = 0;
   let evidence;
   const unsafe = "secret header /private/workspace";
-  const timeout = new Error("production workspace readiness timed out");
+  const timeout = new Error(unsafe);
+  let primaryFailure;
   await assert.rejects(waitForManagedReadiness({
     waitFor: async (check, options) => {
       assert.equal(options.timeoutMs, 30_000);
@@ -237,12 +238,21 @@ test("Managed readiness failure reports only the last safe stage and survives fa
       throw new Error(unsafe);
     },
     onFailure: (value) => { evidence = value; },
-  }), (error) => error === timeout);
+  }), (error) => {
+    primaryFailure = error;
+    return error.cause === timeout;
+  });
   assert.equal(evidence.stage, "authentication-required");
   assert.equal(evidence.category, "error");
   assert.ok(Number.isSafeInteger(evidence.elapsedMs) && evidence.elapsedMs >= 0);
   assert.ok(!JSON.stringify(evidence).includes(unsafe));
-  await assert.rejects(preserveStartupFailure(timeout, async () => { throw new Error(unsafe); }), (error) => error === timeout);
+  const rows = [];
+  const row = await recordCase(rows, releaseCases.find((item) => item.id === "startup-readiness"), () =>
+    preserveStartupFailure(primaryFailure, async () => { throw new Error("fallback: " + unsafe); }));
+  assert.equal(row.status, "FAIL");
+  assert.match(row.observed, /^Managed readiness failed: stage=authentication-required category=error elapsedMs=\d+$/u);
+  assert.ok(!row.observed.includes(unsafe));
+  assert.equal(row.observed, primaryFailure.message);
 });
 
 const gateFixture = () => ({

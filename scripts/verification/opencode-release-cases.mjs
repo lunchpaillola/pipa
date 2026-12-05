@@ -372,8 +372,9 @@ export async function waitForManagedReadiness({ waitFor, exitCode, health, onFai
       }
     }, { timeoutMs: 30_000, label: "production workspace readiness" });
   } catch (error) {
-    onFailure({ ...(lastFailure ?? { stage: "readiness-wait", category: "interrupted" }), elapsedMs: Math.round(performance.now() - started) });
-    throw error;
+    const failure = { ...(lastFailure ?? { stage: "readiness-wait", category: "interrupted" }), elapsedMs: Math.round(performance.now() - started) };
+    onFailure(failure);
+    throw new Error(`Managed readiness failed: stage=${failure.stage} category=${failure.category} elapsedMs=${failure.elapsedMs}`, { cause: error });
   }
 }
 
