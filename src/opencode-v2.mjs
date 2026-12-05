@@ -103,7 +103,7 @@ export function createV2Adapter(options) {
     const normalized = tool ? { ...request, tool } : request;
     const entry = { kind, request, settled: Promise.withResolvers() };
     observer.interactions.set(key, entry);
-    const submitDecision = async (decision) => {
+    const submitDecision = async (decision, authorize) => {
       if (entry.accepted) return;
       if (entry.external) throw new Error("OpenCode request is already settled.");
       signal.throwIfAborted();
@@ -112,6 +112,8 @@ export function createV2Adapter(options) {
       const native = { sessionID: request.sessionID, ...(kind === "form" ? { formID: request.id } : { requestID: request.id }) };
       try {
         if (!await pending(observer, entry)) { settle(entry); throw new Error("OpenCode request is already settled."); }
+        if (authorize && !await authorize()) return false;
+        signal.throwIfAborted();
         try {
           if (kind === "permission") {
             const value = ["reject", "stop"].includes(decision?.type) ? "reject" : decision?.type === "reply" ? decision.reply : null;
@@ -146,9 +148,9 @@ export function createV2Adapter(options) {
         }
       } finally { entry.submitting = false; }
     };
-    const submit = (decision) => {
+    const submit = (decision, authorize) => {
       if (entry.submitting) return Promise.reject(new Error("OpenCode response is already being submitted."));
-      const submission = submitDecision(decision);
+      const submission = submitDecision(decision, authorize);
       observer.handlers.add(submission);
       void submission.then(() => observer.handlers.delete(submission), () => observer.handlers.delete(submission));
       return submission;

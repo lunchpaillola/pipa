@@ -1027,6 +1027,37 @@ test("dispatch permission rejection returns once and keeps the later-response fo
   assert.deepEqual(responses, ["Later update"]);
 });
 
+test("dispatch rechecks responder authorization after native pending lookup", async (t) => {
+  const checked = Promise.withResolvers(), release = Promise.withResolvers();
+  let hold = false, allowed = true, interaction;
+  const permission = { id: "per_dispatch_guard", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  const f = await fixture(t, { onRequest: async ({ url, json }) => {
+    if (hold && url.pathname === "/api/session/ses_one/permission") {
+      checked.resolve();
+      await release.promise;
+      json({ data: [permission] });
+      return true;
+    }
+  } });
+  await f.adapter.execute(f.input("ses_one", {
+    onInteraction: async (item) => { interaction = item; return { type: "cancelled" }; },
+    onResponse() {},
+  }));
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => interaction);
+  hold = true;
+  const submission = interaction.submit({ type: "reply", reply: "once" }, () => allowed);
+  await checked.promise;
+  allowed = hold = false;
+  release.resolve();
+  assert.equal(await submission, false);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/per_dispatch_guard/reply")).length, 0);
+  allowed = true;
+  await interaction.submit({ type: "reply", reply: "once" }, () => allowed);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/per_dispatch_guard/reply")).length, 1);
+});
+
 test("question dismissal interrupts and settles a background turn without a reply", async (t) => {
   const f = await fixture(t);
   const responses = [];

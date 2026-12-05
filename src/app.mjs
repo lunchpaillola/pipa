@@ -114,13 +114,36 @@ export async function startPipa(options = {}) {
     const thread = chat.thread(slackDestinationId(task.destination));
     const model = task.model ?? authorization?.defaultModel;
     const firstDelivery = isDispatch && executor.capabilities?.backgroundResponses ? Promise.withResolvers() : null;
+    let delivering = false;
+    let linkedThread;
     async function forwardUpdate(update, followSignal) {
       const resultThread = await firstDelivery.promise;
-      if (!resultThread || followSignal.aborted) return;
-      if (!await authorize().catch(() => null) || followSignal.aborted) return;
-      await postResult(resultThread, update, followSignal);
+      if (!resultThread) return;
+      await postResult(resultThread, update, followSignal, undefined, async () => {
+        if (signal.aborted || followSignal.aborted) return false;
+        try { await authorize(); } catch { return false; }
+        return !signal.aborted && !followSignal.aborted;
+      });
     }
     let denied = false;
+    async function authorizeInteraction() {
+      try {
+        await authorize();
+      } catch (error) {
+        if (!isDispatch || !delivering) {
+          denied = error instanceof RoutineDeniedError;
+          await abort(error);
+        }
+        throw error;
+      }
+    }
+    function interactionThread() {
+      if (!firstDelivery || !delivering) return thread;
+      return linkedThread ?? firstDelivery.promise.then(async (target) => {
+        if (target) await authorizeInteraction();
+        return target;
+      });
+    }
     let result;
     try {
       result = await executor.runTurn({
@@ -136,19 +159,16 @@ export async function startPipa(options = {}) {
         },
         signal,
         onSession,
-        onInteraction: (interaction) => interactions.onInteraction({
-          thread,
-          authorize: async () => {
-            try {
-              await authorize();
-            } catch (error) {
-              denied = error instanceof RoutineDeniedError;
-              await abort(error);
-              throw error;
-            }
-          },
-          loadAllowedUserIds: async () => (await (isDispatch ? loadCurrentConfig() : loadConfig(paths.config))).allowedSlackUserIds ?? [],
-        }, interaction),
+        onInteraction: async (interaction) => {
+          const target = await interactionThread();
+          if (!target || interaction.signal.aborted) return { type: "cancelled" };
+          return interactions.onInteraction({
+            thread: target,
+            authorize: authorizeInteraction,
+            ...(firstDelivery ? { resolveThread: interactionThread, reauthorizeSubmission: true } : {}),
+            loadAllowedUserIds: async () => (await (isDispatch ? loadCurrentConfig() : loadConfig(paths.config))).allowedSlackUserIds ?? [],
+          }, interaction);
+        },
         onPermissionReplied: interactions.onPermissionReplied,
         onPermissionsReconciled: interactions.onPermissionsReconciled,
         ...(firstDelivery ? {
@@ -158,6 +178,7 @@ export async function startPipa(options = {}) {
         } : {}),
       });
     } catch (error) {
+      delivering = true;
       firstDelivery?.resolve(null);
       if (denied) return destinationDenied;
       if (signal.aborted) throw error;
@@ -165,7 +186,7 @@ export async function startPipa(options = {}) {
         errorSummary: isDispatch ? safeError(error) || "OpenCode execution failed." : "Routine execution failed." };
     }
     const outcome = { status: "succeeded", ...(isDispatch ? { sessionId: result.sessionId } : {}) };
-    let linkedThread;
+    delivering = true;
     try {
       await authorize();
       signal.throwIfAborted();
@@ -184,6 +205,7 @@ export async function startPipa(options = {}) {
           await sessionStore.set(key, result.sessionId);
           await resultThread.subscribe();
           linkedThread = resultThread;
+          firstDelivery?.resolve(resultThread);
         }
         return resultThread;
       };
@@ -212,7 +234,7 @@ export async function startPipa(options = {}) {
         errorSummary: outcome.threadUrl ? "Slack result posted, but delivery or thread setup was incomplete."
           : isDispatch ? "Slack result delivery failed." : "Routine result delivery failed." };
     } finally {
-      firstDelivery?.resolve(linkedThread);
+      firstDelivery?.resolve(null);
     }
     return outcome;
   }
@@ -601,11 +623,12 @@ export function createPendingInteractions(allowedUserIds = []) {
       authorize: context.authorize,
       native: typeof interaction.submit === "function",
     };
-    entry.choose = async (value) => {
+    entry.choose = async (value, user) => {
       if (entry.busy || entry.decision !== undefined) return;
       entry.busy = true;
       try {
-        await interaction.submit?.(value);
+        const submitted = await interaction.submit?.(value, context.reauthorizeSubmission ? () => canRespond(entry, user) : undefined);
+        if (submitted === false) return false;
         if (!interaction.signal.aborted) entry.resolve(value);
       } catch {
         if (entry.decision !== undefined || interaction.signal.aborted) return;
@@ -643,8 +666,9 @@ export function createPendingInteractions(allowedUserIds = []) {
       await previous;
       if (entry.decision === undefined) {
         await entry.authorize?.();
-        entry.message = await postInteraction(context.thread, entry);
-        if (entry.threadId.endsWith(":")) entry.threadId += entry.message.id;
+        entry.message = await postInteraction(context.thread, entry, context.resolveThread);
+        if (!entry.message) entry.resolve({ type: "cancelled" });
+        else if (entry.threadId.endsWith(":")) entry.threadId += entry.message.id;
         if (interaction.signal.aborted) throw interaction.signal.reason;
       }
       const result = await decision;
@@ -692,14 +716,14 @@ export function createPendingInteractions(allowedUserIds = []) {
       return;
     }
     if (event.actionId?.startsWith("pipa_dismiss_")) {
-      await entry.choose({ type: "stop" });
+      await entry.choose({ type: "stop" }, event.user);
       return;
     }
     if (entry.type === "permission") {
       const reply = String(event.value ?? "").split(".")[1];
       if (!["once", "always", "reject"].includes(reply)) return;
       const selectedBy = displayName(event.user?.fullName ?? event.user?.userName);
-      await entry.choose(reply === "reject" ? { type: "reject", ...(selectedBy ? { selectedBy } : {}) } : { type: "reply", reply, ...(selectedBy ? { selectedBy } : {}) });
+      await entry.choose(reply === "reject" ? { type: "reject", ...(selectedBy ? { selectedBy } : {}) } : { type: "reply", reply, ...(selectedBy ? { selectedBy } : {}) }, event.user);
       return;
     }
     if (event.actionId?.startsWith("pipa_custom_")) {
@@ -730,7 +754,7 @@ export function createPendingInteractions(allowedUserIds = []) {
       return;
     }
     if (event.actionId?.startsWith("pipa_submit_")) {
-      if (question.completed) { await entry.choose({ type: "answer", answer: question.answer }); return; }
+      if (question.completed) { await entry.choose({ type: "answer", answer: question.answer }, event.user); return; }
       // Submit carries the current UI state even if earlier selection events arrive late.
       const values = event.raw?.state?.values;
       const blockId = `pipa_question_${entry.token}_${entry.questionIndex}`;
@@ -772,20 +796,24 @@ export function createPendingInteractions(allowedUserIds = []) {
 
   async function advance(entry, user) {
     if (entry.type === "form") {
-      for (const field of entry.request.fields.slice(entry.questionIndex + 1)) if (field?.key) delete entry.formAnswer[field.key];
-      entry.questionIndex++;
+      const fieldIndex = entry.questionIndex++;
+      for (const field of entry.request.fields.slice(fieldIndex + 1)) if (field?.key) delete entry.formAnswer[field.key];
       entry.error = undefined;
       const question = currentQuestion(entry);
       if (question.completed) {
         const selectedBy = displayName(user?.fullName ?? user?.userName);
-        await entry.choose({ type: "answer", answer: question.answer, ...(selectedBy ? { selectedBy } : {}) });
+        if (await entry.choose({ type: "answer", answer: question.answer, ...(selectedBy ? { selectedBy } : {}) }, user) === false) {
+          entry.questionIndex = fieldIndex;
+          delete entry.formAnswer[entry.request.fields[fieldIndex]?.key];
+          delete entry.answers[fieldIndex];
+        }
       } else await entry.message?.edit();
       return;
     }
     if (++entry.questionIndex === (entry.request.questions?.length ?? 1)) {
       const selectedBy = displayName(user?.fullName ?? user?.userName);
       const answers = entry.answers.map(values => values?.map(answer => typeof answer === "string" ? answer : answer.value ?? answer.label) ?? null);
-      await entry.choose({ type: "answer", answers, ...(selectedBy ? { selectedBy } : {}) });
+      await entry.choose({ type: "answer", answers, ...(selectedBy ? { selectedBy } : {}) }, user);
     }
     else entry.message?.edit();
   }
@@ -829,17 +857,17 @@ function renderSubmitted(entry, decision) {
   return { title, content };
 }
 
-async function postInteraction(thread, entry) {
-  const [, channel, threadTs] = thread.id.split(":");
-  const client = thread.adapter?.webClient;
-  if (!client || !channel) throw new Error("Slack interaction context is unavailable.");
+async function postInteraction(thread, entry, resolveThread) {
+  let destination = resolveThread ? null : thread;
   const attached = new Set();
   const attachDetails = async () => {
     const question = currentQuestion(entry);
     if (!question.details || attached.has(entry.questionIndex)) { entry.detailsError = undefined; return; }
     await entry.authorize?.();
+    destination ??= await resolveThread?.();
+    if (!destination || entry.decision !== undefined) return;
     try {
-      await thread.post({ markdown: "Full form details. Use the controls in this thread to answer or dismiss.", files: [{ filename: "form-details.txt", data: Buffer.from(question.details) }] });
+      await destination.post({ markdown: "Full form details. Use the controls in this thread to answer or dismiss.", files: [{ filename: "form-details.txt", data: Buffer.from(question.details) }] });
       attached.add(entry.questionIndex);
       entry.detailsError = undefined;
     } catch {
@@ -848,6 +876,12 @@ async function postInteraction(thread, entry) {
   };
   await attachDetails();
   await entry.authorize?.();
+  destination ??= await resolveThread?.();
+  if (!destination || entry.decision !== undefined) return;
+  entry.threadId = destination.id;
+  const [, channel, threadTs] = destination.id.split(":");
+  const client = destination.adapter?.webClient;
+  if (!client || !channel) throw new Error("Slack interaction context is unavailable.");
   const message = await client.chat.postMessage({
     channel,
     ...(threadTs ? { thread_ts: threadTs } : {}),
@@ -1196,9 +1230,10 @@ export function slackDestinationId({ channelId, threadTs }) {
   return `slack:${channelId}:${threadTs ?? ""}`;
 }
 
-export async function postResult(thread, { text, files = [], slackCard }, signal, onFirstMessage) {
+export async function postResult(thread, { text, files = [], slackCard }, signal, onFirstMessage, canPost) {
   if (signal?.aborted) return;
   if (slackCard && !files.length) {
+    if (canPost && !await canPost()) return;
     let message;
     let rejected = false;
     try {
@@ -1215,6 +1250,7 @@ export async function postResult(thread, { text, files = [], slackCard }, signal
   }
   if (signal?.aborted) return;
   if (files.length) {
+    if (canPost && !await canPost()) return;
     try {
       return await thread.post({ markdown: text, files });
     } catch {
@@ -1225,7 +1261,7 @@ export async function postResult(thread, { text, files = [], slackCard }, signal
   let firstMessage;
   let destination = thread;
   for (const markdown of splitSlackMarkdown(text)) {
-    if (signal?.aborted) return;
+    if (signal?.aborted || (canPost && !await canPost())) return;
     const message = await destination.post({ markdown });
     if (!firstMessage) {
       firstMessage = message;

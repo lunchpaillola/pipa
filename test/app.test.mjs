@@ -84,6 +84,29 @@ test("native string forms allow multiline answers in Slack", async t => {
   assert.deepEqual((await f.result).answer, { body: "first\nsecond" });
 });
 
+test("dispatch form stays editable when authorization is revoked during native submission", async (t) => {
+  let allowed = ["U1"];
+  const f = slackForm(t, [{ key: "body", type: "string", required: true }], undefined, {
+    reauthorizeSubmission: true, loadAllowedUserIds: async () => allowed,
+  }, {
+    async submit(value, authorize) {
+      if (value.answer.body === "Old answer") allowed = ["U2"];
+      if (!await authorize()) return false;
+      f.decisions.push(value);
+    },
+  });
+  await waitFor(f.card);
+  const original = f.card();
+  await f.text("Old answer");
+  assert.equal(f.card(), original);
+  assert.deepEqual(f.decisions, []);
+  let modal;
+  await f.click("custom", { user: { userId: "U2" }, openModal: async value => { modal = value; } });
+  assert.ok(modal, "an authorized responder can still use the original card");
+  await f.controls.onCustomAnswer({ privateMetadata: modal.privateMetadata, relatedThread: f.thread, user: { userId: "U2" }, values: { answer: "New answer" } });
+  assert.deepEqual((await f.result).answer, { body: "New answer" });
+});
+
 test("failed form-detail uploads can be retried from the same Slack card", async t => {
   const f = slackForm(t, [{ key: "external", type: "external", url: `https://example.com/?state=${"x".repeat(3100)}` }]);
   const upload = f.thread.post;
@@ -2492,6 +2515,84 @@ test("Slack dispatch runs independent tasks and uses the result as the continuab
   assert.equal(calls.at(-1).sessionId, "ses_C3");
 });
 
+test("dispatch moves unsent controls to the bound root before files finish and keeps posted controls usable", async (t) => {
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  const uploading = Promise.withResolvers();
+  const uploaded = Promise.withResolvers();
+  const cards = [], posts = [], updated = [], decisions = [];
+  let action, aborted = 0;
+  const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] };
+  const signal = new AbortController();
+  const app = await startPipa({
+    config,
+    chat: {
+      onNewMention() {}, onSubscribedMessage() {}, onAction(handler) { action = handler; },
+      async initialize() {}, async shutdown() {},
+      thread(id) {
+        const thread = slackInteractionThread({ id, posted: cards, updated });
+        thread.post = async (value) => {
+          posts.push([id, value]);
+          if (value.files) { uploading.resolve(); await uploaded.promise; }
+          return { id: "101.000001" };
+        };
+        return thread;
+      },
+    },
+    checkSlackToken: async () => ({}),
+    sessionStore: { keys: () => [], get: () => "ses_dispatch", set: async () => {} },
+    executor: {
+      capabilities: { backgroundResponses: true },
+      stopAll() { signal.abort(); },
+      abortTurn() { aborted++; },
+      async runTurn(input) { await input.onSession("ses_dispatch"); started.resolve(input); return result.promise; },
+    },
+  });
+  t.after(async () => { result.resolve({ sessionId: "ses_dispatch", text: "finished" }); uploaded.resolve(); await app.shutdown(); });
+  const done = app.dispatch([{ channel: "C1", prompt: "dispatch" }]);
+  const input = await started.promise;
+  function permission(id) {
+    return input.onInteraction({
+      type: "permission", sessionId: "ses_dispatch", request: { id, action: "read" }, signal: signal.signal,
+      async submit(value, authorize) { if (authorize && !await authorize()) return false; decisions.push([id, value.reply]); },
+    });
+  }
+  const first = permission("first");
+  await waitFor(() => cards.length === 1);
+  const queued = permission("queued");
+  void queued.catch(() => {});
+  result.resolve({ sessionId: "ses_dispatch", text: "finished", files: [{ filename: "report.txt", data: Buffer.from("report") }] });
+  await uploading.promise;
+  const answer = (card, threadId, userId = "U1") => {
+    const allow = slackAction(card, "pipa_permission_once_");
+    return action({ actionId: allow.action_id, value: allow.value, threadId, user: { userId } });
+  };
+  assert.equal(cards[0].thread_ts, undefined);
+  await answer(cards[0], "slack:C1:1.0");
+  await first;
+  await waitFor(() => cards.length === 2);
+  const root = "slack:C1:101.000001";
+  assert.equal(cards[1].thread_ts, "101.000001");
+  await answer(cards[1], "slack:C1:2.0");
+  await answer(cards[1], root, "U2");
+  await input.onResponse({ text: "later" }, signal.signal);
+  await input.onError(new Error("native failure"), signal.signal);
+  assert.deepEqual(posts.slice(-2), [[root, { markdown: "later" }], [root, { markdown: "Pipa failed: native failure" }]]);
+  config.allowedSlackChannelIds = ["C2"];
+  await answer(cards[1], root);
+  await input.onResponse({ text: "withdrawn" }, signal.signal);
+  assert.equal(posts.length, 4);
+  assert.equal(aborted, 0);
+  assert.equal(updated.length, 1);
+  assert.deepEqual(decisions, [["first", "once"]]);
+  config.allowedSlackChannelIds = ["C1"];
+  await answer(cards[1], root);
+  await queued;
+  uploaded.resolve();
+  assert.equal((await done)[0].status, "succeeded");
+  assert.deepEqual(decisions, [["first", "once"], ["queued", "once"]]);
+});
+
 test("local dispatch uses the routine destination policy and reports delivery failure without rerunning", async (t) => {
   const posts = [];
   const calls = [];
@@ -2579,6 +2680,13 @@ test("local dispatch uses the routine destination policy and reports delivery fa
   assert.equal(sessions.get("slack:C3:101.000001"), "ses_long");
   const [failed] = await app.dispatch([{ channel: "C3", prompt: "failed" }]);
   assert.equal(failed.errorSummary, "Provider quota exhausted for [redacted]");
+  for (const prompt of ["undelivered", "failed"]) {
+    const call = calls.find((entry) => entry.prompt === prompt);
+    const observerSignal = new AbortController().signal;
+    assert.deepEqual(await call.onInteraction({ signal: observerSignal }), { type: "cancelled" });
+    await call.onError(new Error("no bound root"), observerSignal);
+  }
+  assert.equal(posts.length, 3, "unbound tasks must not deliver their later responses or controls");
 
   const file = path.join(cwd, "batch.json");
   await writeFile(file, Buffer.alloc(1024 * 1024));
