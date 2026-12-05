@@ -27,3 +27,11 @@ Changes: [#94](https://github.com/lunchpaillola/pipa/pull/94).
 Pipa now handles late failures from cancelled OpenCode v1 requests without triggering an unhandled rejection.
 
 Changes: [#95](https://github.com/lunchpaillola/pipa/pull/95).
+
+## Routine updates and dispatch approvals in Slack
+
+On OpenCode v2, later routine responses arrive in the same result thread without requiring a Slack reply, while the thread remains linked to that run. Dispatch approvals and forms appear in the destination channel before the first result, then in the result thread for subsequent requests.
+
+Routine-run approvals and forms expire after the first response without stopping native execution. Reply to the result thread to enable controls for the continuing session.
+
+Changes: [#96](https://github.com/lunchpaillola/pipa/pull/96).
