@@ -292,6 +292,8 @@ is a standalone prompt and Slack channel:
 Each task starts its own OpenCode session in the profile's working directory,
 just like a routine. Each result starts a new thread in the chosen channel;
 later OpenCode v2 responses go to that thread, and replies continue the session.
+Approvals or forms needed before the first result appear in the destination channel.
+Once the result thread opens, new approvals and forms go there.
 The command returns per-task outcomes and
 any result links after the batch finishes; a
 delivery failure does not retry execution. Access to the local profile grants
@@ -312,6 +314,7 @@ mentioning the bot again if mention-only mode is enabled.
 ### Routines
 
 Routines run scheduled work and send results to a channel or existing thread. Replies continue that session. Routines use the profile's directory, tools, permissions, and allowlists.
+On OpenCode v2, later responses arrive in the same result thread without a Slack reply while the thread is still linked to that run's session.
 
 Preview agent-assisted changes, check the JSON, and confirm before saving:
 
