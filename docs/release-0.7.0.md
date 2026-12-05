@@ -13,3 +13,11 @@ Changes: [#91](https://github.com/lunchpaillola/pipa/pull/91).
 As a Slack-requested restart begins, Pipa tries to swap 👀 for ✅ on the exact message that requested it. The replacement posts a separate reply in the same thread when it is ready.
 
 Changes: [#92](https://github.com/lunchpaillola/pipa/pull/92).
+
+## Slack manifest export on demand
+
+`pipa init` now saves your profile configuration without creating or overwriting `slack-manifest.json`. Existing manifest files are left untouched.
+
+Use `pipa manifest` to print a fresh local Slack app template from your active profile. It contains no tokens and does not contact Slack or change your saved configuration. It is not an export of your app’s current Slack settings.
+
+Changes: [#94](https://github.com/lunchpaillola/pipa/pull/94).
