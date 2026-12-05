@@ -56,7 +56,6 @@ export function pipaPaths(home = process.env.PIPA_HOME || os.homedir()) {
   return {
     directory,
     config: path.join(directory, "config.json"),
-    manifest: path.join(directory, "slack-manifest.json"),
     lock: path.join(directory, "pipa.lock"),
     routines: path.join(directory, "routines.json"),
     routinesLock: path.join(directory, "routines.lock"),
@@ -306,8 +305,7 @@ export function createModelSetting(file = pipaPaths().config, writeJson = writeP
   };
 }
 
-export async function saveConfig(config, paths = pipaPaths(), manifest = createManifest(config.botName)) {
-  await writePrivateJson(paths.manifest, manifest);
+export async function saveConfig(config, paths = pipaPaths()) {
   await writePrivateJson(paths.config, config);
 }
 

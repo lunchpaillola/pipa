@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createServer } from "node:net";
@@ -10,10 +11,10 @@ runtime.env.npm_config_cache = path.join(runtime.cache, "npm");
 runtime.env.npm_config_userconfig = path.join(runtime.config, "npmrc");
 await writeFile(runtime.env.npm_config_userconfig, "");
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-const filename = `${packageJson.name.replace("@", "").replace("/", "-")}-${packageJson.version}.tgz`;
 try {
-  await run("npm", ["pack", "--pack-destination", directory]);
-  await run("npm", ["install", "--ignore-scripts", "--prefix", path.join(directory, "install"), path.join(directory, filename)]);
+  const packed = JSON.parse((await run("npm", ["pack", "--json", "--pack-destination", directory])).stdout);
+  const archive = Array.isArray(packed) ? packed[0] : packed[packageJson.name] ?? packed;
+  await run("npm", ["install", "--ignore-scripts", "--prefix", path.join(directory, "install"), path.join(directory, archive.filename)]);
 
   const bin = await realpath(path.join(directory, "install", "node_modules", ".bin", process.platform === "win32" ? "pipa.cmd" : "pipa"));
   const command = process.platform === "win32" ? bin : process.execPath;
@@ -34,23 +35,20 @@ try {
   if (typeof packedRestart.startRestartWatcher !== "function" || typeof packedRestart.runRestartWorker !== "function") throw new Error("Packed restart worker is unavailable.");
   const installedCli = path.join(installedRoot, "bin", "pipa.mjs");
 
-  for (const version of ["1.19.0", "2.0.29", "2.2.5"]) await smoke(version, installedCli, stdout.trim());
+  const v1 = await fakeEngine("1.19.0");
+  await smokeCli(installedCli, v1.fakeBin);
+  console.log(`Packed CLI ${packageJson.version} (${archive.filename}, ${archive.integrity}): installed exports and common checks passed.`);
+  await smokeManaged(installedCli, v1);
+  await smokeManaged(installedCli, await fakeEngine("2.2.5"));
 } finally {
   await runtime.teardown();
 }
 
-async function smoke(version, installedCli, pipaVersion) {
+async function fakeEngine(version) {
   const directory = path.join(runtime.root, version);
   await mkdir(directory);
-  const home = path.join(directory, "home");
-  const workingDirectory = path.join(directory, "work");
   const fakeBin = path.join(directory, "fake-bin");
-  await Promise.all([
-    writeFile(path.join(directory, "fetch-mock.mjs"), "globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });\n"),
-    mkdir(home),
-    mkdir(workingDirectory),
-    mkdir(fakeBin),
-  ]);
+  await mkdir(fakeBin);
   const reservation = createServer();
   await new Promise((resolve, reject) => {
     reservation.once("error", reject);
@@ -79,12 +77,16 @@ if (process.argv[2] === "--version") {
     ? `@ECHO off\r\n"${process.execPath}" "%~dp0fake-opencode.cjs" %*\r\n`
     : `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/fake-opencode.cjs" "$@"\n`);
   if (process.platform !== "win32") await chmod(fakeOpenCode, 0o755);
+  return { version, directory, fakeBin, managedPort };
+}
 
+async function smokeCli(installedCli, fakeBin) {
+  const home = runtime.home;
+  const workingDirectory = runtime.workspace;
+  const fetchMock = path.join(runtime.root, "fetch-mock.mjs");
+  await writeFile(fetchMock, "globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });\n");
   const init = await run(process.execPath, [installedCli, "init"], {
     ...runtime.env,
-    HOME: home,
-    USERPROFILE: home,
-    PIPA_HOME: home,
     PIPA_BOT_NAME: "Pack Bot",
     PIPA_SLACK_APP_TOKEN: "xapp-test",
     PIPA_SLACK_BOT_TOKEN: "xoxb-test",
@@ -92,7 +94,7 @@ if (process.argv[2] === "--version") {
     PIPA_ALLOWED_USER_IDS: "",
     PIPA_ALLOWED_BOT_IDS: "",
     PIPA_MENTION_ONLY: "true",
-    NODE_OPTIONS: `--import=${pathToFileURL(path.join(directory, "fetch-mock.mjs")).href}`,
+    NODE_OPTIONS: `--import=${pathToFileURL(fetchMock).href}`,
     PATH: `${fakeBin}${path.delimiter}${runtime.env.PATH}`,
   }, "", workingDirectory);
   if (init.stdout.includes("xapp-test") || init.stdout.includes("xoxb-test")) throw new Error("Packed init echoed Slack credentials.");
@@ -101,24 +103,23 @@ if (process.argv[2] === "--version") {
     throw new Error(`Packed init did not write config: ${error.message}\nstdout:\n${init.stdout}\nstderr:\n${init.stderr}`);
   });
   const config = JSON.parse(configText);
-  const manifest = JSON.parse(await readFile(path.join(home, ".pipa", "slack-manifest.json"), "utf8"));
   if (config.botName !== "Pack Bot" || config.workingDirectory !== await realpath(workingDirectory)) throw new Error("Packed init wrote invalid config.");
   if (config.mentionOnly !== true) throw new Error("Packed init did not persist mentionOnly.");
-  if (manifest.display_information.name !== "Pack Bot") throw new Error("Packed init wrote invalid manifest.");
-  if (!["channels:read", "assistant:write", "commands"].every((scope) => manifest.oauth_config.scopes.bot.includes(scope))) throw new Error("Packed init wrote incomplete Slack bot scopes.");
-  if (JSON.stringify(manifest.features.slash_commands.map((entry) => entry.command)) !== JSON.stringify(["/pack-bot", "/pipa"])) throw new Error("Packed manifest omitted named/compatibility commands.");
+  const legacyManifest = path.join(home, ".pipa", "slack-manifest.json");
+  await assert.rejects(readFile(legacyManifest), { code: "ENOENT" }, "Packed init wrote a manifest file.");
   config.defaultModel = { providerID: "openai", modelID: "pack-model" };
   await writeFile(path.join(home, ".pipa", "config.json"), JSON.stringify(config));
   const beforeExport = await readFile(path.join(home, ".pipa", "config.json"), "utf8");
-  const exported = await run(process.execPath, [installedCli, "manifest"], { ...process.env, PIPA_HOME: home });
-  if (JSON.stringify(JSON.parse(exported.stdout)) !== JSON.stringify(manifest)) throw new Error("Packed manifest export did not use the existing profile.");
+  const exported = await run(process.execPath, [installedCli, "manifest"]);
+  const manifest = JSON.parse(exported.stdout);
+  if (manifest.display_information.name !== "Pack Bot") throw new Error("Packed manifest export did not use the existing profile.");
+  if (!["channels:read", "assistant:write", "commands"].every((scope) => manifest.oauth_config.scopes.bot.includes(scope))) throw new Error("Packed manifest omitted Slack bot scopes.");
+  if (JSON.stringify(manifest.features.slash_commands.map((entry) => entry.command)) !== JSON.stringify(["/pack-bot", "/pipa"])) throw new Error("Packed manifest omitted named/compatibility commands.");
   if (/xapp-test|xoxb-test/u.test(exported.stdout)) throw new Error("Packed manifest export exposed credentials.");
   if (await readFile(path.join(home, ".pipa", "config.json"), "utf8") !== beforeExport) throw new Error("Packed manifest export changed config.");
+  await assert.rejects(readFile(legacyManifest), { code: "ENOENT" }, "Packed manifest export wrote a manifest file.");
 
-  const preview = await run(process.execPath, [installedCli, "routine", "create", "--prompt", "Pack preview", "--timezone", "America/New_York", "--channel", "C123", "--every", "1d", "--times", "05:00", "--preview", "--json"], {
-    ...runtime.env,
-    PIPA_HOME: home,
-  }, "", workingDirectory);
+  const preview = await run(process.execPath, [installedCli, "routine", "create", "--prompt", "Pack preview", "--timezone", "America/New_York", "--channel", "C123", "--every", "1d", "--times", "05:00", "--preview", "--json"], runtime.env, "", workingDirectory);
   const previewJson = JSON.parse(preview.stdout);
   if (JSON.stringify(previewJson.routine.model) !== JSON.stringify(config.defaultModel)) throw new Error("Packed routine preview lost the model snapshot.");
   if (!previewJson.ok || !previewJson.preview || previewJson.routine.schedule.frequency !== "daily" || previewJson.routine.schedule.times[0] !== "05:00") {
@@ -126,7 +127,7 @@ if (process.argv[2] === "--version") {
   }
   if (await readFile(path.join(home, ".pipa", "routines.json"), "utf8").then(() => true, () => false)) throw new Error("Packed routine preview mutated state.");
 
-  const cancelledHome = path.join(directory, "cancelled-home");
+  const cancelledHome = path.join(runtime.root, "cancelled-home");
   await mkdir(cancelledHome);
   const restartHelp = await run(process.execPath, [installedCli, "restart", "--help"], { ...runtime.env, PIPA_HOME: cancelledHome });
   if (!restartHelp.stdout.includes("pipa restart [--status]")) throw new Error("Packed restart help is unavailable.");
@@ -142,11 +143,15 @@ if (process.argv[2] === "--version") {
   if (await readFile(path.join(cancelledHome, ".pipa", "config.json"), "utf8").then(() => true, () => false)) {
     throw new Error("Cancelled init wrote config.");
   }
+}
 
-  const managedWorkingDirectory = await realpath(workingDirectory);
+async function smokeManaged(installedCli, { version, directory, fakeBin, managedPort }) {
+  const workingDirectory = path.join(directory, "work");
   const managedHome = path.join(directory, "managed-home");
   const managedConfigDirectory = path.join(managedHome, ".pipa");
   const assertionFile = path.join(directory, "managed-assertion.txt");
+  await mkdir(workingDirectory);
+  const managedWorkingDirectory = await realpath(workingDirectory);
   await mkdir(managedConfigDirectory, { recursive: true });
   await writeFile(path.join(managedConfigDirectory, "config.json"), JSON.stringify({
     botName: "Managed Pack Bot",
@@ -171,7 +176,7 @@ if (process.argv[2] === "--version") {
       OPENAI_API_KEY: "pack-sentinel",
       PIPA_SLACK_BOT_TOKEN: "xoxb-forbidden-child-marker",
       Slack_Client_Secret: "forbidden-child-marker",
-    }, "", workingDirectory);
+    }, "", directory);
   } catch (error) {
     managedError = error;
   }
@@ -181,7 +186,7 @@ if (process.argv[2] === "--version") {
   if (managedAssertion !== "managed-ok") throw new Error("Packed Managed start did not run OpenCode.");
   if (!managedError?.message.includes("OpenCode server exited unexpectedly with code 23")) throw new Error("Packed Managed start did not propagate the OpenCode exit.");
   if (managedError.message.includes("pack-sentinel")) throw new Error("Packed Managed start exposed an environment secret.");
-  process.stdout.write(`Packed CLI ${pipaVersion} loaded both adapters/client, previewed a routine, initialized, cancelled, and ran Managed start with native ${version} contract.\n`);
+  console.log(`Packed Managed start passed the fake OpenCode ${version} contract.`);
 }
 
 function run(command, args, environment, input, currentDirectory) {

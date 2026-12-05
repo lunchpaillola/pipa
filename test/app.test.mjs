@@ -981,15 +981,28 @@ test("native steering serializes admission without cancelling OpenCode execution
   await runner.drain();
 });
 
-test("init validates dependencies before replacing config", async () => {
-  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-init-"));
-  const paths = pipaPaths(home);
-  const input = { botName: "Local Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home };
-  const valid = { paths, checkOpenCode: async () => "1.0.0", checkSlackAppToken: async () => ({ ok: true }), checkSlackToken: async () => ({ ok: true }) };
+test("init saves only config and validates inputs before replacing it", async (t) => {
+  const runtime = await createRuntimeFixture();
+  t.after(() => runtime.teardown());
+  const paths = pipaPaths(runtime.home);
+  const legacyManifest = path.join(paths.directory, "slack-manifest.json");
+  const legacyContents = '{ "custom": true }\n';
+  const input = { botName: "Local Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: runtime.workspace };
+  const valid = { paths, environment: runtime.env, checkOpenCode: async () => "1.0.0", checkSlackAppToken: async () => ({ ok: true }), checkSlackToken: async () => ({ ok: true }) };
   await initializePipa(input, valid);
+  assert.equal(JSON.parse(await readFile(paths.config, "utf8")).botName, "Local Pipa");
+  await assert.rejects(readFile(legacyManifest), { code: "ENOENT" });
+
+  await writeFile(legacyManifest, legacyContents);
+  await initializePipa({ ...input, botName: "Renamed Pipa" }, valid);
   const before = await readFile(paths.config, "utf8");
-  const manifestBefore = await readFile(paths.manifest, "utf8");
-  const file = path.join(home, "not-a-directory");
+  assert.equal(JSON.parse(before).botName, "Renamed Pipa");
+  assert.equal(await readFile(legacyManifest, "utf8"), legacyContents);
+
+  await assert.rejects(initializePipa({ ...input, botName: "Invalid\nName" }, {
+    ...valid, checkOpenCode: async () => assert.fail("Init checked OpenCode before validating the bot name."),
+  }), /Bot name must be 1 to 35 characters on one line/u);
+  const file = path.join(runtime.home, "not-a-directory");
   await writeFile(file, "x");
   const failures = [
     () => initializePipa({ ...input, workingDirectory: file }, valid),
@@ -1001,7 +1014,7 @@ test("init validates dependencies before replacing config", async () => {
   for (const fail of failures) {
     await assert.rejects(fail());
     assert.equal(await readFile(paths.config, "utf8"), before);
-    assert.equal(await readFile(paths.manifest, "utf8"), manifestBefore);
+    assert.equal(await readFile(legacyManifest, "utf8"), legacyContents);
   }
   assert.doesNotMatch(before.replace("xapp-test", "").replace("xoxb-test", ""), /xoxb|xapp/u);
 });

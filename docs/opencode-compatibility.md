@@ -231,8 +231,9 @@ migration target is each pinned v1 release (**1.18.35 / 1.19.0**) to native
 ### Matched snapshots and rollback
 
 `PIPA_HOME` is the parent of `.pipa`, not `.pipa` itself. Preserve the complete
-stopped Pipa profile: config/manifest, `sessions.json`, `routines.json`, restart
-records and `opencode-recovery.json` when present. Keep credentials private.
+stopped Pipa profile: `config.json`, `sessions.json`, `routines.json`, restart
+records, and any legacy `slack-manifest.json` or `opencode-recovery.json`.
+Keep credentials private.
 Preserve OpenCode's actual database/storage plus database companions, credentials,
 configuration, definitions, plugins and their package sources from the same
 checkpoint. Include project-local `.opencode` definitions/configuration too.

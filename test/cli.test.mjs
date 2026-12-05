@@ -321,10 +321,11 @@ test("manifest exports the current existing-profile template without secrets or 
   const { home, paths } = await setup();
   const config = JSON.parse(await readFile(paths.config, "utf8"));
   await writePrivateJson(paths.config, { ...config, botName: "Chopper", defaultModel: { providerID: "openai", modelID: "a" }, managementSecret: "must-not-be-exported" });
-  await writePrivateJson(paths.manifest, { customCachedManifest: true });
+  const legacyManifest = path.join(paths.directory, "slack-manifest.json");
+  await writePrivateJson(legacyManifest, { customCachedManifest: true });
   await writePrivateJson(paths.sessions, { "slack:C123:1.0": "ses_saved" });
   await writePrivateJson(paths.routines, { version: 1, routines: [] });
-  const files = [paths.config, paths.manifest, paths.sessions, paths.routines];
+  const files = [paths.config, legacyManifest, paths.sessions, paths.routines];
   const before = await Promise.all(files.map((file) => readFile(file, "utf8")));
   const invoke = (...args) => spawnSync(process.execPath, [cli, "manifest", ...args], { encoding: "utf8", env: { ...process.env, PIPA_HOME: home } });
   const result = invoke();
