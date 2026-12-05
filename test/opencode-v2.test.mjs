@@ -1107,6 +1107,15 @@ test("native model discovery accepts missing display names", async (t) => {
   assert.deepEqual(catalog.models, [{ providerID: "native", id: "unnamed", name: undefined }]);
 });
 
+test("native model discovery rejects an enabled entry without provider identity", async (t) => {
+  const f = await fixture(t, { onRequest: ({ url, json }) => {
+    if (url.pathname !== "/api/model") return;
+    json({ data: [{ id: "unqualified", enabled: true }] });
+    return true;
+  } });
+  await assert.rejects(f.adapter.listModels(process.cwd(), new AbortController().signal), /invalid model catalog/u);
+});
+
 test("native model discovery is credential-free and switching precedes exact prompt admission", async (t) => {
   let defaultUnavailable = true;
   const f = await fixture(t, { onRequest: async ({ req, res, url, json }) => {

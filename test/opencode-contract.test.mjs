@@ -387,17 +387,13 @@ test("v1 baseline: exact prompt, trusted context and persisted-session continuat
   wire.assertComplete();
 });
 
-test("v1 models: discovery supports the shipped flat picker and native object catalog without inference", async (t) => {
+test("v1 models: discovery returns provider-qualified entries without credentials or inference", async (t) => {
   const { runtime, document, executor, wire } = await fixture(t);
-  document.routes.push({ method: "GET", path: "/config/providers", query: { directory: runtime.workspace }, repeatLast: true,
+  document.routes.push({ method: "GET", path: "/config/providers", query: { directory: runtime.workspace },
     responses: [{ json: { providers: [{ id: "connected", models: { shared: { name: "Shared", apiKey: "private-provider-secret" } } },
-      { id: "other", models: { shared: { id: "shared", name: "Other" } } }], default: { connected: "shared" } } }] });
-  assert.deepEqual(await executor.listModels(runtime.workspace), [
-    { providerID: "connected", modelID: "shared", name: "Shared" }, { providerID: "other", modelID: "shared", name: "Other" },
-  ]);
+      { id: "other", models: { shared: { id: "shared" } } }], default: { connected: "shared" } } }] });
   assert.deepEqual(await executor.listModels({ workingDirectory: runtime.workspace }), {
-    models: [{ providerID: "connected", id: "shared", name: "Shared", variants: ["default"] }, { providerID: "other", id: "shared", name: "Other", variants: ["default"] }],
-    defaultModel: { providerID: "connected", id: "shared", variant: "default" },
+    models: [{ providerID: "connected", id: "shared", name: "Shared" }, { providerID: "other", id: "shared", name: "shared" }],
   });
   assert.ok(wire.calls.every((call) => call.method === "GET"));
   wire.assertComplete();
@@ -557,7 +553,7 @@ test("v2 models: healthy catalog reads can exceed five seconds without fatal rec
     { method: "GET", path: "/api/model", query: { "location[directory]": runtime.workspace }, responses: [{ json: { location, data: [model] } }] },
     { method: "GET", path: "/api/model/default", query: { "location[directory]": runtime.workspace }, responses: [{ json: { location, data: model } }] },
   );
-  assert.deepEqual(await bounded(executor.listModels(runtime.workspace), { timeoutMs: 8_000 }), [{ providerID: "connected", modelID: "shared", name: "Shared" }]);
+  assert.deepEqual(await bounded(executor.listModels({ workingDirectory: runtime.workspace }), { timeoutMs: 8_000 }), { models: [{ providerID: "connected", id: "shared", name: "Shared" }] });
   assert.deepEqual(failures, []);
 });
 
@@ -574,7 +570,7 @@ test("v1 models: picker discovery is bounded at 30s and aborts native reads", as
   } });
   await executor.ready(runtime.workspace);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const rejected = assert.rejects(executor.listModels(runtime.workspace), /Model discovery timed out/u);
+  const rejected = assert.rejects(executor.listModels({ workingDirectory: runtime.workspace }), /Model discovery timed out/u);
   await reading.promise;
   t.mock.timers.tick(29_999);
   assert.ok(signals.every((signal) => !signal.aborted));
@@ -633,7 +629,7 @@ test("v2 models: a catalog body can finish beyond the former 30s deadline", asyn
   } });
   await executor.ready(runtime.workspace);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const discovery = executor.listModels(runtime.workspace);
+  const discovery = executor.listModels({ workingDirectory: runtime.workspace });
   const outcome = discovery.then((value) => ({ value }), (error) => ({ error }));
   await reached.promise;
   t.mock.timers.tick(30_001);
@@ -642,7 +638,7 @@ test("v2 models: a catalog body can finish beyond the former 30s deadline", asyn
   const result = await outcome;
   t.mock.timers.reset();
   assert.equal(result.error, undefined);
-  assert.deepEqual(result.value, [{ providerID: "native", modelID: "slow", name: undefined }]);
+  assert.deepEqual(result.value, { models: [{ providerID: "native", id: "slow", name: undefined }] });
 });
 
 for (const [error, expected] of [
@@ -674,7 +670,6 @@ test("v2 models: provider-qualified discovery, native explicit selection and mov
   const catalog = await executor.listModels({ workingDirectory: runtime.workspace });
   assert.equal(executor.capabilities.liveModelSwitch, true);
   assert.deepEqual(catalog, { models: ["connected", "other"].map((providerID) => ({ providerID, id: "shared", name: "Shared" })) });
-  assert.deepEqual(await executor.listModels(runtime.workspace), ["connected", "other"].map((providerID) => ({ providerID, modelID: "shared", name: "Shared" })));
   assert.equal(wire.calls.filter((call) => call.path === "/api/model/default").length, 0);
   const select = (model) => executor.switchModel({ sessionId: input.sessionId, model, workingDirectory: runtime.workspace });
   for (const invalid of [{ ...model, variant: "" }, undefined]) await assert.rejects(select(invalid), /Invalid/u);
@@ -694,7 +689,7 @@ test("v2 models: provider-qualified discovery, native explicit selection and mov
     query: { "location[directory]": path.dirname(runtime.workspace) }, repeatLast: true,
     responses: pathname.endsWith("/default") ? [{ json: { location: { directory: path.dirname(runtime.workspace) }, data: { ...model, id: "not-in-catalog" } } }] : [{ status: 503 }] });
   await select(null);
-  assert.equal(wire.calls.filter((call) => call.path === "/api/model").length, 2, "Reset never lists the starting or moved location's catalog");
+  assert.equal(wire.calls.filter((call) => call.path === "/api/model").length, 1, "Reset never lists the starting or moved location's catalog");
   assert.deepEqual(wire.calls.filter((call) => call.method === "POST" && call.path.endsWith("/model")).at(-1).body,
     { model: { providerID: "connected", id: "not-in-catalog", variant: "default" } });
   assert.equal(wire.calls.filter((call) => call.method === "POST" && call.path.endsWith("/model")).length, 5);

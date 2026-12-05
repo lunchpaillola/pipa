@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { abortable } from "./opencode-abort.mjs";
 import { normalizeModel } from "./state.mjs";
 
 // The facade owns files, controllers and caller callbacks; this adapter owns v1 wire data.
@@ -11,11 +12,10 @@ export function createV1Adapter({ request, baseUrl, fetchImpl, headers, pollInte
         if (!provider?.models || typeof provider.models !== "object" || Array.isArray(provider.models)) throw new Error("Invalid provider models.");
         return Object.entries(provider.models).map(([id, model]) => {
           const selected = normalizeModel({ providerID: provider.id, modelID: model?.id ?? id });
-          return { providerID: selected.providerID, id: selected.modelID, name: typeof model?.name === "string" ? model.name : id, variants: ["default"] };
+          return { providerID: selected.providerID, id: selected.modelID, name: typeof model?.name === "string" ? model.name : id };
         });
       });
-      const selected = models.find((model) => catalog.default?.[model.providerID] === model.id);
-      return { models, defaultModel: selected ? { providerID: selected.providerID, id: selected.id, variant: "default" } : null };
+      return { models };
     },
     async resolveSession(sessionId, workingDirectory, controller) {
       let messages = [];
@@ -358,14 +358,4 @@ async function* readServerSentEvents(response, signal) {
       }
     }
   } finally { signal?.removeEventListener("abort", abort); }
-}
-
-function abortable(operation, signal) {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const settle = (callback, value) => { signal.removeEventListener("abort", abort); callback(value); };
-    const abort = () => settle(reject, signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(operation).then((value) => settle(resolve, value), (error) => settle(reject, error));
-  });
 }
