@@ -49,13 +49,17 @@ async function publish(file, value) {
   } finally { await rm(temporary, { force: true }); }
 }
 
+function validRestartDestination(destination) {
+  return typeof destination.channelId === "string" && /^[A-Z][A-Z0-9]+$/u.test(destination.channelId)
+    && (destination.threadTs === undefined || /^\d+\.\d+$/u.test(destination.threadTs))
+    && (destination.messageTs === undefined || /^\d+\.\d+$/u.test(destination.messageTs));
+}
+
 function validRequest(request, identity) {
   return request && validId(request.id) && request.id === request.generation
     && same(request, identity) && Number.isFinite(request.createdAt)
     && request.expiresAt === request.createdAt + ACCEPT_MS
-    && (!request.destination || (typeof request.destination.channelId === "string"
-      && /^[A-Z][A-Z0-9]+$/u.test(request.destination.channelId)
-      && (request.destination.threadTs === undefined || /^\d+\.\d+$/u.test(request.destination.threadTs))));
+    && (!request.destination || validRestartDestination(request.destination));
 }
 
 // Generation is identity, not a grant: local execution keeps the existing local-user authority.
@@ -64,8 +68,7 @@ export async function requestRestart({ home, now = Date.now, destination } = {})
   const identity = await readInstanceLock(pipaPaths(home).lock);
   if (!verifyInstanceOwner(identity)) throw new Error("Pipa is not running. Run `pipa start` to recover a stale lock.");
   const createdAt = now();
-  if (destination && (!/^[A-Z][A-Z0-9]+$/u.test(destination.channelId ?? "")
-    || (destination.threadTs !== undefined && !/^\d+\.\d+$/u.test(destination.threadTs)))) {
+  if (destination && !validRestartDestination(destination)) {
     throw new Error("Invalid restart destination.");
   }
   const request = { ...identity, id: identity.generation, createdAt, expiresAt: createdAt + ACCEPT_MS, ...(destination ? { destination } : {}) };
@@ -207,7 +210,7 @@ export function startRestartWatcher({ home, identity, shutdown, spawn: spawnImpl
       phase = "cleanup";
       let timer;
       try {
-        await Promise.race([Promise.resolve().then(shutdown), new Promise((_, reject) => {
+        await Promise.race([Promise.resolve().then(() => shutdown(request.destination)), new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error("Cleanup timed out.")), timing.cleanupMs);
         })]);
       } finally { clearTimeout(timer); }

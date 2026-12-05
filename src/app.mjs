@@ -483,6 +483,17 @@ export async function startPipa(options = {}) {
       }
     },
     stop,
+    async acknowledgeRestart(destination) {
+      if (!destination?.messageTs) return;
+      const key = slackDestinationId(destination);
+      const pending = pendingReactions.get(key);
+      const index = pending?.findIndex((entry) => entry.message.id === destination.messageTs) ?? -1;
+      if (index === -1) return;
+      const [entry] = pending.splice(index, 1);
+      if (pending.length === 0) pendingReactions.delete(key);
+      await withTimeout(finishReaction(entry.thread, entry.message, "white_check_mark"), 2_000,
+        "Slack restart acknowledgment timed out.", options.signal).catch(() => undefined);
+    },
     async postRestartReady(destination) {
       assertRoutineDestinationAllowed(destination, config.allowedSlackChannelIds ?? []);
       return chat.thread(slackDestinationId(destination)).post(`${config.botName} restarted and is ready.`);
@@ -1175,6 +1186,7 @@ function slackContext(thread, message) {
     PIPA_MESSAGE_CHANNEL: "slack",
     PIPA_CURRENT_SLACK_CHANNEL_ID: channelId,
     PIPA_CURRENT_SLACK_THREAD_TS: threadTs,
+    PIPA_CURRENT_SLACK_MESSAGE_TS: /^\d+\.\d+$/u.test(message.id ?? "") ? message.id : "",
     PIPA_REQUESTER_SLACK_USER_ID: message.author?.userId ?? message.author?.id ?? "",
   };
 }

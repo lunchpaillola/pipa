@@ -364,7 +364,7 @@ for (const sessionId of [null, "ses_existing"]) test(`Slack requests preserve th
   assert.equal(input.prompt, "summarize current\n\nFull links:\nhttps://example.com/current");
   assert.deepEqual(input.contextEnvironment, {
     PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1",
-    PIPA_CURRENT_SLACK_THREAD_TS: "1.000001", PIPA_REQUESTER_SLACK_USER_ID: "U1",
+    PIPA_CURRENT_SLACK_THREAD_TS: "1.000001", PIPA_CURRENT_SLACK_MESSAGE_TS: "4.000001", PIPA_REQUESTER_SLACK_USER_ID: "U1",
   });
   assert.deepEqual(input.attachments, [attachment]);
   assert.equal(input.sessionId, sessionId);
@@ -375,6 +375,7 @@ for (const sessionId of [null, "ses_existing"]) test(`Slack requests preserve th
   assert.equal(reads.length, 0);
   assert.equal(calls[1].prompt, "follow up");
   assert.equal(calls[1].contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS, "1.000001");
+  assert.equal(calls[1].contextEnvironment.PIPA_CURRENT_SLACK_MESSAGE_TS, "5.000001");
 });
 
 async function threadContextApp(t, options = {}) {
@@ -1790,6 +1791,7 @@ test("Slack composition subscribes mentions, restores sessions, and ignores unsu
     PIPA_MESSAGE_CHANNEL: "slack",
     PIPA_CURRENT_SLACK_CHANNEL_ID: "C2",
     PIPA_CURRENT_SLACK_THREAD_TS: "2.0",
+    PIPA_CURRENT_SLACK_MESSAGE_TS: "",
     PIPA_REQUESTER_SLACK_USER_ID: "U3",
   });
   assert.deepEqual(calls.find(({ prompt }) => prompt === "summarize").attachments, [attachment]);
@@ -2046,19 +2048,27 @@ test("cancels an active Slack turn without posting another shutdown notice", asy
   assert.deepEqual(reactions, ["add:eyes", "remove:eyes"]);
 });
 
-test("restores a restarting thread and continues its session", async () => {
+test("acknowledges the exact restart request before shutdown and resumes the thread", async (t) => {
   const firstHandlers = {};
   const posts = [];
+  const initialReactions = [];
+  const requestTs = "2.000001";
+  const destination = { channelId: "C1", threadTs: "1.0", messageTs: requestTs };
   const sessions = new Map();
   const sessionStore = {
     keys: () => [...sessions.keys()],
     get: (key) => sessions.get(key) ?? null,
     set: async (key, value) => sessions.set(key, value),
   };
-  let rejectTurn;
   const thread = {
     id: "slack:C1:1.0",
-    adapter: { addReaction: async () => undefined, removeReaction: async () => undefined },
+    adapter: {
+      addReaction: async (...args) => initialReactions.push(["add", ...args]),
+      async removeReaction(...args) {
+        initialReactions.push(["remove", ...args]);
+        if (args[1] === requestTs) throw new Error("no_reaction");
+      },
+    },
     channel: { isDM: false, channelVisibility: "private" },
     subscribe: async () => undefined,
     post: async (text) => posts.push(text),
@@ -2074,19 +2084,30 @@ test("restores a restarting thread and continues its session", async () => {
     executor: {
       runTurn: async ({ onSession }) => {
         await onSession("ses_restart");
-        return new Promise((_, reject) => rejectTurn = reject);
+        return { pending: true, sessionId: "ses_restart" };
       },
-      stopAll(reason) { rejectTurn?.(reason); },
+      stopAll() {},
     },
     checkSlackToken: async () => ({ ok: true }),
     sessionStore,
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
+  t.after(() => firstApp.shutdown());
 
-  await firstHandlers.mention(thread, { id: "1", text: "@U1 restart", author: { userId: "U1" }, raw: {} });
-  await waitFor(() => rejectTurn);
+  await firstHandlers.mention(thread, { id: requestTs, text: "@U1 restart", author: { userId: "U1" }, raw: {} });
+  await waitFor(() => sessions.has(thread.id));
+  await firstApp.acknowledgeRestart({ channelId: "C1", threadTs: "1.0" });
+  await firstApp.acknowledgeRestart({ ...destination, messageTs: "1.0" });
+  assert.deepEqual(initialReactions, [["add", thread.id, requestTs, "eyes"]]);
+  await firstApp.acknowledgeRestart(destination);
+  await firstApp.acknowledgeRestart(destination);
   firstApp.stop(new PipaRestartingError());
   await firstApp.shutdown();
+  assert.deepEqual(initialReactions, [
+    ["add", thread.id, requestTs, "eyes"],
+    ["remove", thread.id, requestTs, "eyes"],
+    ["add", thread.id, requestTs, "white_check_mark"],
+  ]);
 
   const replacementHandlers = {};
   const restored = [];
@@ -2095,7 +2116,7 @@ test("restores a restarting thread and continues its session", async () => {
     chat: {
       onNewMention() {},
       onSubscribedMessage(handler) { replacementHandlers.subscribed = handler; },
-      thread: () => ({ ...thread, subscribe: async () => restored.push(thread.id) }),
+      thread: (id) => ({ ...thread, id, subscribe: async () => restored.push(id) }),
       async initialize() {},
       async shutdown() {},
     },
@@ -2110,15 +2131,17 @@ test("restores a restarting thread and continues its session", async () => {
     sessionStore,
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
+  t.after(() => replacement.shutdown());
+  const reactionsBeforeReady = initialReactions.length;
   await replacement.postRestartReady({ channelId: "C1", threadTs: "1.0" });
-  await assert.rejects(replacement.postRestartReady({ channelId: "C2", threadTs: "1.0" }), /not allowed/u);
+  await assert.rejects(replacement.postRestartReady({ ...destination, channelId: "C2" }), /not allowed/u);
+  assert.equal(initialReactions.length, reactionsBeforeReady);
   await replacementHandlers.subscribed(thread, { id: "2", text: "how are ya feeling", author: { userId: "U1" }, raw: {} });
   await waitFor(() => posts.length === 2);
 
   assert.deepEqual(restored, [thread.id]);
   assert.deepEqual(resumed, ["ses_restart"]);
   assert.deepEqual(posts, ["Chopper restarted and is ready.", { markdown: "Feeling good." }]);
-  await replacement.shutdown();
 });
 
 test("ignores mentions from unauthorized users or channels", async () => {
