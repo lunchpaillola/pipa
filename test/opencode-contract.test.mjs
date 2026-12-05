@@ -184,7 +184,10 @@ test("v2 background responses keep attachment context after initial admission an
   await writeFile(legacyJournal, "legacy journal retained untouched");
   document.routes.find((route) => route.path.endsWith("/prompt")).body.files = [{ uri: `data:text/plain;base64,${Buffer.from("native background input").toString("base64")}`, name: "notes.txt" }];
   const responses = [];
-  const result = await executor.runTurn({ ...input, contextEnvironment: { PIPA_MESSAGE_CHANNEL: "slack" },
+  const result = await executor.runTurn({ ...input, contextEnvironment: {
+    PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1",
+    PIPA_CURRENT_SLACK_THREAD_TS: "123.456", PIPA_CURRENT_SLACK_MESSAGE_TS: "124.567",
+  },
     attachments: [{ name: "notes.txt", mimeType: "text/plain", fetchData: async () => Buffer.from("native background input") }],
     onResponse: async (response) => responses.push(response) });
   assert.equal(result.pending, true);
@@ -192,6 +195,7 @@ test("v2 background responses keep attachment context after initial admission an
   const admitted = wire.calls.find((call) => call.path.endsWith("/prompt"));
   assert.match(admitted.body.files[0].uri, /^data:/u);
   const instructions = wire.calls.find((call) => call.method === "PUT" && call.path.endsWith("pipa.slack")).body.value;
+  assert.match(instructions, /run `pipa restart --channel C1 --thread 123\.456 --message 124\.567`/u);
   const directory = instructions.match(/private artifact directory: ([^\n]+)/u)[1];
   await access(directory);
   await writeFile(path.join(directory, "result.txt"), "verified background output");
