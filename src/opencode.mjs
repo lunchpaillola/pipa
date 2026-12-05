@@ -227,7 +227,7 @@ export function createOpenCodeExecutor(options = {}) {
     }
   }
 
-  async function runTurn({ prompt, sessionId, model, defaultModel, workingDirectory, contextEnvironment = {}, attachments = [], signal, onSession, beforeLocationRetry, onInteraction, onPermissionReplied, onPermissionsReconciled, onResponse, onError, waitForFirstResponse }) {
+  async function runTurn({ prompt, sessionId, model, defaultModel, workingDirectory, contextEnvironment = {}, attachments = [], signal, onSession, beforeLocationRetry, onInteraction, onPermissionReplied, onPermissionsReconciled, onResponse, onError, waitForFirstResponse, initialInteractionsOnly }) {
     if (!prompt?.trim()) throw new Error("A prompt is required.");
     if (stopReason) throw stopReason;
     const legacySession = options.connection?.major === 1 || capabilities?.backgroundResponses === false;
@@ -267,7 +267,7 @@ export function createOpenCodeExecutor(options = {}) {
           beforeLocationRetry: (metadata, signal) => abortable(Promise.resolve(beforeLocationRetry?.(metadata, signal)), signal),
           onInteraction, onPermissionReplied, onPermissionsReconciled,
           ...(capabilities.backgroundResponses && onResponse ? {
-            waitForFirstResponse,
+            waitForFirstResponse, initialInteractionsOnly,
             onResponse: async (text, messageId, followSignal) => onResponse(await response(text, selectedSessionId, artifactDirectory, slackTurn, richReply), followSignal),
             onError,
           } : {}) });
@@ -364,6 +364,7 @@ export function createOpenCodeExecutor(options = {}) {
         turn.controller.abort(reason);
       }
     },
+    async retireRoutineObserver(sessionId) { await adapter?.retireRoutineObserver?.(sessionId); },
     stopAll(reason = new PipaStoppedError()) {
       stopReason ??= reason;
       readinessController.abort(stopReason);
