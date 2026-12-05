@@ -21,3 +21,9 @@ Changes: [#92](https://github.com/lunchpaillola/pipa/pull/92).
 Use `pipa manifest` to print a fresh local Slack app template from your active profile. It contains no tokens and does not contact Slack or change your saved configuration. It is not an export of your app’s current Slack settings.
 
 Changes: [#94](https://github.com/lunchpaillola/pipa/pull/94).
+
+## OpenCode v1 cancellation fix
+
+Pipa now handles late failures from cancelled OpenCode v1 requests without triggering an unhandled rejection.
+
+Changes: [#95](https://github.com/lunchpaillola/pipa/pull/95).
