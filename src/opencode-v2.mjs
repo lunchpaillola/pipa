@@ -477,6 +477,12 @@ export function createV2Adapter(options) {
       try { await client.session.interrupt({ sessionID: sessionId, resume: false }, { signal: controller.signal }); }
       finally { controllers.delete(controller); }
     },
+    async retireRoutineObserver(sessionId) {
+      const observer = observers.get(sessionId);
+      if (!observer?.initialInteractionsOnly || observer.firstResponseWaiter) return;
+      detach(observer);
+      await Promise.allSettled([observer.task, observer.interactionTask, observer.registration, observer.contextUpdate, observer.reconciliation, ...observer.handlers]);
+    },
     stopAll(reason = new Error("OpenCode bridge stopped.")) {
       stopped = reason;
       const current = [...observers.values()];

@@ -365,6 +365,7 @@ export function createOpenCodeExecutor(options = {}) {
         turn.controller.abort(reason);
       }
     },
+    async retireRoutineObserver(sessionId) { await adapter?.retireRoutineObserver?.(sessionId); },
     stopAll(reason = new PipaStoppedError()) {
       stopReason ??= reason;
       readinessController.abort(stopReason);

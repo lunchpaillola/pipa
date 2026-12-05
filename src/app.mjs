@@ -116,6 +116,7 @@ export async function startPipa(options = {}) {
     const firstDelivery = executor.capabilities?.backgroundResponses ? Promise.withResolvers() : null;
     let delivering = false;
     let linkedThread;
+    let sessionId;
     async function forwardUpdate(update, followSignal) {
       const resultThread = await firstDelivery.promise;
       if (!resultThread) return;
@@ -159,7 +160,10 @@ export async function startPipa(options = {}) {
           PIPA_REQUESTER_SLACK_USER_ID: requesterId,
         },
         signal,
-        onSession,
+        onSession: (id) => {
+          sessionId = id;
+          return onSession?.(id);
+        },
         onInteraction: async (interaction) => {
           const target = await interactionThread();
           if (!target || interaction.signal.aborted) return { type: "cancelled" };
@@ -183,6 +187,7 @@ export async function startPipa(options = {}) {
     } catch (error) {
       delivering = true;
       firstDelivery?.resolve(null);
+      if (!isDispatch && firstDelivery && sessionId) await executor.retireRoutineObserver?.(sessionId);
       if (denied) return destinationDenied;
       if (signal.aborted) throw error;
       return { status: "failed", errorCode: "executor_failed",
@@ -205,10 +210,15 @@ export async function startPipa(options = {}) {
         const resultThread = chat.thread(key);
         if (isDispatch) outcome.threadUrl = new URL(`/archives/${channelId}/p${resultThreadTs.replace(".", "")}`, slackAuth.url || "https://app.slack.com").href;
         if (result.sessionId) {
+          const previous = !isDispatch && firstDelivery && threadTs ? sessionStore.get(key) : null;
           await sessionStore.set(key, result.sessionId);
-          await resultThread.subscribe();
-          linkedThread = resultThread;
-          firstDelivery?.resolve(resultThread);
+          try {
+            await resultThread.subscribe();
+            linkedThread = resultThread;
+            firstDelivery?.resolve(resultThread);
+          } finally {
+            if (previous && previous !== result.sessionId) await executor.retireRoutineObserver?.(previous);
+          }
         }
         return resultThread;
       };
@@ -238,6 +248,7 @@ export async function startPipa(options = {}) {
           : isDispatch ? "Slack result delivery failed." : "Routine result delivery failed." };
     } finally {
       firstDelivery?.resolve(null);
+      if (!isDispatch && firstDelivery && !linkedThread && sessionId) await executor.retireRoutineObserver?.(sessionId);
     }
     return outcome;
   }
@@ -661,16 +672,35 @@ export function createPendingInteractions(allowedUserIds = []) {
     const requestId = interaction.request.requestID ?? interaction.request.requestId ?? interaction.request.id;
     const permissionKey = interaction.type === "permission" && requestId ? `${interaction.sessionId}:${requestId}` : null;
     if (permissionKey) permissionRequests.set(permissionKey, entry);
-    const conversationKey = context.thread.id;
-    const previous = tails.get(conversationKey) ?? Promise.resolve();
+    let conversationKey;
     let release;
-    const tail = new Promise((resolve) => { release = resolve; });
-    tails.set(conversationKey, tail);
+    function queueThread(id) {
+      release?.();
+      conversationKey = id;
+      const previous = tails.get(id) ?? Promise.resolve();
+      const tail = Promise.withResolvers();
+      tails.set(id, tail.promise);
+      release = () => {
+        tail.resolve();
+        if (tails.get(id) === tail.promise) tails.delete(id);
+      };
+      return previous;
+    }
+    function changeDestination(target) {
+      if (!target || target.id === conversationKey || entry.decision !== undefined) return target;
+      return queueThread(target.id).then(async () => {
+        if (entry.decision === undefined) await entry.authorize?.();
+        return target;
+      });
+    }
     try {
-      await previous;
+      await queueThread(context.thread.id);
       if (entry.decision === undefined) {
         await entry.authorize?.();
-        entry.message = await postInteraction(context.thread, entry, context.resolveThread);
+        entry.message = await postInteraction(context.thread, entry, context.resolveThread && (() => {
+          const target = context.resolveThread();
+          return target?.then ? target.then(changeDestination) : changeDestination(target);
+        }));
         if (!entry.message) entry.resolve({ type: "cancelled" });
         else if (entry.threadId.endsWith(":")) entry.threadId += entry.message.id;
         if (interaction.signal.aborted) throw interaction.signal.reason;
@@ -686,7 +716,6 @@ export function createPendingInteractions(allowedUserIds = []) {
       pending.delete(token);
       if (permissionKey) permissionRequests.delete(permissionKey);
       release();
-      if (tails.get(conversationKey) === tail) tails.delete(conversationKey);
     }
   }
 

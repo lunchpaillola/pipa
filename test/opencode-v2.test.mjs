@@ -265,6 +265,33 @@ test("routine follows native responses but retires old controls until Slack cont
   assert.deepEqual(resumed.sort(), [form.id, permission.id]);
 });
 
+test("retiring a replaced routine observer stops local reads without interrupting native sessions", async (t) => {
+  const f = await fixture(t);
+  const replies = [];
+  const follow = (id) => ({ onResponse: async (text) => replies.push([id, text]), onInteraction: async () => ({ type: "cancelled" }) });
+  async function finishRoutine(id) {
+    const first = f.adapter.execute(f.input(id, {
+      ...follow(id), waitForFirstResponse: true, initialInteractionsOnly: true,
+    }));
+    await until(() => f.requests.some((request) => request.path === `/api/session/${id}/prompt`));
+    f.reply(id, `msg_first_${id}`, "First result");
+    assert.equal(await first, "First result");
+  }
+  await finishRoutine("ses_old");
+  await finishRoutine("ses_new");
+  await finishRoutine("ses_continued");
+  await f.adapter.execute(f.input("ses_continued", follow("ses_continued")));
+  await f.adapter.retireRoutineObserver("ses_old");
+  await f.adapter.retireRoutineObserver("ses_continued");
+  f.reply("ses_old", "msg_old_late", "Obsolete output");
+  f.reply("ses_new", "msg_new_late", "Current output");
+  f.reply("ses_continued", "msg_continued_late", "Human continuation");
+  await until(() => replies.length >= 2);
+  assert.deepEqual(replies.sort(), [["ses_continued", "Human continuation"], ["ses_new", "Current output"]]);
+  assert.ok(!f.requests.some((request) => request.path.endsWith("/msg_old_late")));
+  assert.ok(!f.requests.some((request) => request.path.endsWith("/interrupt")));
+});
+
 test("native session creation accepts returned identity without a directory-spelling veto", async (t) => {
   const f = await fixture(t, { onRequest: ({ req, url, json }) => {
     if (url.pathname !== "/api/session" || req.method !== "POST") return;
