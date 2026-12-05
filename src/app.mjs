@@ -3,7 +3,7 @@ import path from "node:path";
 import { Chat, Modal, TextInput } from "chat";
 import { createSlackAdapter } from "@chat-adapter/slack";
 import { createMemoryState } from "@chat-adapter/state-memory";
-import { canonicalWorkingDirectory, createManifest, createModelSetting, createSessionStore, loadConfig, pipaPaths, saveConfig, slackCommandNames } from "./state.mjs";
+import { canonicalWorkingDirectory, createModelSetting, createSessionStore, loadConfig, pipaPaths, saveConfig, slackCommandName, slackCommandNames } from "./state.mjs";
 import { createModelPicker } from "./models.mjs";
 import { richSlackReply } from "./slack-cards.mjs";
 import { formQuestion, textAnswer } from "./slack-forms.mjs";
@@ -16,7 +16,7 @@ class RoutineDeniedError extends Error {}
 
 export async function initializePipa(input, options = {}) {
   const paths = options.paths ?? pipaPaths();
-  const manifest = createManifest(input.botName);
+  slackCommandName(input.botName);
   const config = {
     botName: input.botName.trim(),
     slackAppToken: requireToken(input.slackAppToken, "Slack app token", "xapp-"),
@@ -35,8 +35,8 @@ export async function initializePipa(input, options = {}) {
   const slackAuth = await (options.checkSlackToken ?? checkSlackToken)(config.slackBotToken);
   warnMissingSlackScopes(slackAuth, options.warn);
 
-  await saveConfig(config, paths, manifest);
-  return { config, manifest, paths };
+  await saveConfig(config, paths);
+  return { config, paths };
 }
 
 export async function startPipa(options = {}) {
