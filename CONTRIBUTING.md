@@ -97,7 +97,7 @@ Isolate OpenCode HOME/XDG, database, configuration, and supported platform-speci
 
 Also check `mentionOnly`: unmentioned replies in subscribed threads are ignored when enabled and accepted when disabled; mentions still continue the same session. Routine create/preview must snapshot the selected default, and later default changes must not rewrite that saved model. During shutdown, pending model saves drain before Slack disconnects; accepted Socket event acknowledgments have a bounded drain after ingress detaches. Verify restart readiness and recovery separately from model-save confirmation.
 
-For an existing profile, test `pipa manifest` as a read-only local-template export: credentials must be absent and config, sessions, routines, and cached manifest must remain unchanged. It must not contact Slack or claim to preserve unknown remote app settings. Use the README's existing-installation upgrade path instead of rerunning `pipa init`. Native adapter tests cover both named/alias entry points with the same user/channel authorization; inspect the installation identity in the modal before saving via a shared alias.
+For an existing profile, test `pipa manifest` as a read-only local-template export: credentials must be absent and config, sessions, routines, and any legacy manifest file must remain unchanged. It must not contact Slack or claim to preserve unknown remote app settings. Use the README's existing-installation upgrade path instead of rerunning `pipa init`. Native adapter tests cover both named/alias entry points with the same user/channel authorization; inspect the installation identity in the modal before saving via a shared alias.
 
 ## Releases
 
