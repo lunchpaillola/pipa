@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { abortable } from "../src/opencode-abort.mjs";
 import {
   cleanChildEnvironment,
   checkOpenCodeConnection,
@@ -301,6 +302,14 @@ test("a turn can be cancelled while unbounded readiness is pending, and stopAll 
   await cancelled;
   executor.stopAll();
   assert.equal(probeSignal.aborted, true);
+});
+
+test("an already-aborted wait preserves the abort reason and observes a late failure", async () => {
+  const reason = new Error("cancelled");
+  const operation = Promise.withResolvers();
+  await assert.rejects(abortable(operation.promise, AbortSignal.abort(reason)), (error) => error === reason);
+  operation.reject(new Error("operation failed after cancellation"));
+  await new Promise(setImmediate);
 });
 
 for (const method of ["switchModel", "listModels", "runTurn"]) test(`cancelled ${method} observes a readiness failure without an unhandled rejection`, async (t) => {

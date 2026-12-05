@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { abortable } from "./opencode-abort.mjs";
 import { normalizeModel } from "./state.mjs";
 
 // The facade owns files, controllers and caller callbacks; this adapter owns v1 wire data.
@@ -358,14 +359,4 @@ async function* readServerSentEvents(response, signal) {
       }
     }
   } finally { signal?.removeEventListener("abort", abort); }
-}
-
-function abortable(operation, signal) {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const settle = (callback, value) => { signal.removeEventListener("abort", abort); callback(value); };
-    const abort = () => settle(reject, signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(operation).then((value) => settle(resolve, value), (error) => settle(reject, error));
-  });
 }

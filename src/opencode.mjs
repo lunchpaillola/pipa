@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, realpath, rm, writeFile } from "nod
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { abortable } from "./opencode-abort.mjs";
 import { createV1Adapter } from "./opencode-v1.mjs";
 import { createV2Adapter } from "./opencode-v2.mjs";
 import { normalizeModel } from "./state.mjs";
@@ -792,22 +793,6 @@ function delay(delayMs, signal) {
     const abort = () => settle(reject, signal.reason);
     const timer = setTimeout(() => settle(resolve), delayMs);
     signal?.addEventListener("abort", abort, { once: true });
-  });
-}
-
-function abortable(operation, signal) {
-  if (signal.aborted) {
-    void Promise.resolve(operation).catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  return new Promise((resolve, reject) => {
-    const settle = (callback, value) => {
-      signal.removeEventListener("abort", abort);
-      callback(value);
-    };
-    const abort = () => settle(reject, signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(operation).then((value) => settle(resolve, value), (error) => settle(reject, error));
   });
 }
 
