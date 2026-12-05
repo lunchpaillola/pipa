@@ -292,6 +292,59 @@ test("retiring a replaced routine observer stops local reads without interruptin
   assert.ok(!f.requests.some((request) => request.path.endsWith("/interrupt")));
 });
 
+test("retiring a routine with a cancelled queued card does not wait for another session or release the next card early", async (t) => {
+  const f = await fixture(t);
+  const registry = createPendingInteractions();
+  const cards = [];
+  const thread = { id: "slack:C1:1.0", adapter: { webClient: { chat: {
+    async postMessage(card) { cards.push(card); return { ts: `${cards.length}.0` }; },
+    async update() {}, async delete() {},
+  } } } };
+  const signal = new AbortController().signal;
+  const standalone = (id) => registry.onInteraction({ thread }, {
+    type: "permission", sessionId: id, request: { id, action: "read" }, signal, submit: async () => {},
+  });
+  const answer = (card) => {
+    const action = card.blocks.flatMap((block) => block.elements ?? []).find((element) => element.action_id?.startsWith("pipa_permission_once_"));
+    return registry.onAction({ actionId: action.action_id, value: action.value, threadId: thread.id, user: { userId: "U1" } });
+  };
+  try {
+    const ordinary = standalone("ordinary");
+    await until(() => cards.length === 1);
+    const queued = Promise.withResolvers();
+    const first = f.adapter.execute(f.input("ses_old_routine", {
+      waitForFirstResponse: true, initialInteractionsOnly: true, onResponse() {},
+      onInteraction: (interaction) => {
+        const handler = registry.onInteraction({ thread }, interaction);
+        queued.resolve();
+        return handler;
+      },
+    }));
+    await until(() => f.requests.some((request) => request.path === "/api/session/ses_old_routine/prompt"));
+    const permission = { id: "per_queued_routine", sessionID: "ses_old_routine", action: "bash", resources: ["pwd"] };
+    f.permissions.push(permission);
+    f.globalEvent("permission.asked", permission);
+    await queued.promise;
+    const following = standalone("following");
+    f.reply("ses_old_routine", "msg_old_routine", "First result");
+    assert.equal(await first, "First result");
+    let retired = false;
+    const retirement = f.adapter.retireRoutineObserver("ses_old_routine").then(() => { retired = true; });
+    await new Promise(setImmediate);
+    assert.equal(retired, true, "retirement must not wait for the unrelated first card");
+    assert.equal(cards.length, 1, "the following card still waits for the ordinary card");
+    await answer(cards[0]);
+    await ordinary;
+    await until(() => cards.length === 2);
+    await answer(cards[1]);
+    await following;
+    await retirement;
+    assert.ok(!f.requests.some((request) => request.path.endsWith("/per_queued_routine/reply")));
+  } finally {
+    await registry.close();
+  }
+});
+
 test("native session creation accepts returned identity without a directory-spelling veto", async (t) => {
   const f = await fixture(t, { onRequest: ({ req, url, json }) => {
     if (url.pathname !== "/api/session" || req.method !== "POST") return;

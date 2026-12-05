@@ -681,10 +681,13 @@ export function createPendingInteractions(allowedUserIds = []) {
       const tail = Promise.withResolvers();
       tails.set(id, tail.promise);
       release = () => {
-        tail.resolve();
-        if (tails.get(id) === tail.promise) tails.delete(id);
+        // A cancelled card can finish early without releasing cards behind its predecessor.
+        void previous.then(() => {
+          tail.resolve();
+          if (tails.get(id) === tail.promise) tails.delete(id);
+        });
       };
-      return previous;
+      return Promise.race([previous, decision]);
     }
     function changeDestination(target) {
       if (!target || target.id === conversationKey || entry.decision !== undefined) return target;
