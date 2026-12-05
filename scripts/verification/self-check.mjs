@@ -6,7 +6,7 @@ import { access, readFile, rm } from "node:fs/promises";
 import { createRuntimeFixture, waitFor, FIXTURE_TEARDOWN_TIMEOUT_MS } from "../../test/helpers/runtime-fixture.mjs";
 import { assertTurnOutcome } from "../../test/helpers/opencode-contract.mjs";
 import { assertPin, compatibilityExit, selectGate, recordCase, finishCell, unobservedPlatforms, CELL_WORKER_TIMEOUT_MS, PINS, MODES, BETA_PINS, BETA_CASE_IDS } from "../test-opencode-matrix.mjs";
-import { observeRuntimeReadiness, observeNativeAdmissions, assertRestartRoutineAdmission, releaseCases, runCell, protectedToolCommand, recordSharedCase } from "./opencode-release-cases.mjs";
+import { waitForManagedReadiness, preserveStartupFailure, observeRuntimeReadiness, observeNativeAdmissions, assertRestartRoutineAdmission, releaseCases, runCell, protectedToolCommand, recordSharedCase } from "./opencode-release-cases.mjs";
 import { checkOpenCodeConnection } from "../../src/opencode.mjs";
 import { createWireFixture, loadWireFixture } from "../../test/helpers/opencode-contract.mjs";
 import { createProvider } from "./opencode-provider.mjs";
@@ -206,6 +206,43 @@ test("native readiness observer validates generation, auth and configured worksp
       assert.equal(calls.includes("/api/experimental/migration/v1"), false);
     }
   } finally { await runtime.teardown(); }
+});
+
+test("Managed startup reuses the first successful readiness connection", async () => {
+  const connection = { major: 2, version: "2.2.5", headers: { authorization: "synthetic" } };
+  let observations = 0;
+  const result = await waitForManagedReadiness({ waitFor, exitCode: () => null, health: async () => {
+    assert.equal(++observations, 1);
+    return connection;
+  } });
+  assert.equal(result, connection);
+  assert.equal(observations, 1);
+});
+
+test("Managed readiness failure reports only the last safe stage and survives fallback failure", async () => {
+  let observations = 0;
+  let evidence;
+  const unsafe = "secret header /private/workspace";
+  const timeout = new Error("production workspace readiness timed out");
+  await assert.rejects(waitForManagedReadiness({
+    waitFor: async (check, options) => {
+      assert.equal(options.timeoutMs, 30_000);
+      assert.equal(await check(), false);
+      assert.equal(await check(), false);
+      throw timeout;
+    },
+    exitCode: () => null,
+    health: async (onStage) => {
+      onStage(++observations === 1 ? "authenticated-workspace" : "authentication-required");
+      throw new Error(unsafe);
+    },
+    onFailure: (value) => { evidence = value; },
+  }), (error) => error === timeout);
+  assert.equal(evidence.stage, "authentication-required");
+  assert.equal(evidence.category, "error");
+  assert.ok(Number.isSafeInteger(evidence.elapsedMs) && evidence.elapsedMs >= 0);
+  assert.ok(!JSON.stringify(evidence).includes(unsafe));
+  await assert.rejects(preserveStartupFailure(timeout, async () => { throw new Error(unsafe); }), (error) => error === timeout);
 });
 
 const gateFixture = () => ({

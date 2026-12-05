@@ -337,13 +337,49 @@ export function fakeChat() {
   return chat;
 }
 
-export async function observeRuntimeReadiness({ facade, baseUrl, workingDirectory, environment, pin, fetch: fetchImpl = fetch, startupTimeoutMs = 1000 }) {
+export async function observeRuntimeReadiness({ facade, baseUrl, workingDirectory, environment, pin, fetch: fetchImpl = fetch, startupTimeoutMs = 1000, onStage = () => {} }) {
+  onStage("authenticated-workspace");
   const connection = await facade.checkOpenCodeConnection(baseUrl, workingDirectory, { environment, fetch: fetchImpl, startupTimeoutMs });
+  onStage("exact-version");
   assertPin(connection.version, pin);
+  onStage("authentication-required");
   const response = await fetchImpl(`${baseUrl}${connection.major === 1 ? "/global/health" : "/api/info"}`, { signal: AbortSignal.timeout(startupTimeoutMs) });
   try { assert.equal(response.status, 401, "Engine must require authentication"); }
   finally { await response.body?.cancel(); }
   return connection;
+}
+
+// Only fixed labels leave this observer; raw errors can contain request data.
+export async function waitForManagedReadiness({ waitFor, exitCode, health, onFailure }) {
+  const started = performance.now();
+  let lastFailure;
+  try {
+    return await waitFor(async () => {
+      if (exitCode() !== null) {
+        lastFailure ??= { stage: "cli-start", category: "process-exited" };
+        throw new Error("Actual Managed CLI exited before readiness");
+      }
+      let stage = "authenticated-workspace";
+      try { return await health((value) => { stage = value; }); }
+      catch (error) {
+        const category = error?.code === "ERR_ASSERTION" ? "assertion"
+          : error?.name === "TimeoutError" || /^OpenCode workspace readiness check timed out/u.test(error?.message) ? "timeout"
+          : /^OpenCode authentication failed/u.test(error?.message) ? "authentication"
+          : /^OpenCode workspace identity mismatch/u.test(error?.message) ? "workspace-mismatch"
+          : /^OpenCode .*protocol/u.test(error?.message) ? "protocol" : "error";
+        lastFailure = { stage, category };
+        return false;
+      }
+    }, { timeoutMs: 30_000, label: "production workspace readiness" });
+  } catch (error) {
+    onFailure({ ...(lastFailure ?? { stage: "readiness-wait", category: "interrupted" }), elapsedMs: Math.round(performance.now() - started) });
+    throw error;
+  }
+}
+
+export async function preserveStartupFailure(error, fallback) {
+  try { await fallback(); }
+  finally { throw error; }
 }
 
 function toolEnvironmentAllowed(environment) {
@@ -500,8 +536,8 @@ export async function runCell({ candidate, pin, mode, migration = false, caseIds
     executor = facade.createOpenCodeExecutor({ ...options, environment: runtime.env, fetch: connectedFetch, pollIntervalMs: 50 });
     return executor;
   };
-  const health = async (url = baseUrl) => {
-    const connection = await observeRuntimeReadiness({ facade, baseUrl: url, workingDirectory: runtime.workspace, environment: runtime.env, pin });
+  const health = async (url = baseUrl, onStage) => {
+    const connection = await observeRuntimeReadiness({ facade, baseUrl: url, workingDirectory: runtime.workspace, environment: runtime.env, pin, onStage });
     cell.adapterSelected = `v${connection.major} (authenticated identity; turn compatibility tested separately)`;
     cell.evidence.connection = { major: connection.major, version: connection.version, workspaceVerified: true };
     return connection;
@@ -610,6 +646,7 @@ export async function runCell({ candidate, pin, mode, migration = false, caseIds
       try {
         if (mode === "managed") {
           let output = "";
+          let connection;
           for (let attempt = 0; attempt < 3; attempt++) {
             const reservation = createServer();
             await runtime.listen(reservation);
@@ -624,18 +661,15 @@ export async function runCell({ candidate, pin, mode, migration = false, caseIds
             output = "";
             for (const stream of [managed.child.stdout, managed.child.stderr]) stream.on("data", (data) => { output = (output + data).slice(-8192); });
             try {
-              await runtime.waitFor(async () => {
-                assert.equal(managed.child.exitCode, null, `Actual Managed CLI exited before readiness: ${output}`);
-                return health().catch(() => false);
-              }, { timeoutMs: 30_000, label: "production workspace readiness" });
+              connection = await waitForManagedReadiness({ waitFor: runtime.waitFor, exitCode: () => managed.child.exitCode,
+                health: (onStage) => health(baseUrl, onStage), onFailure: (failure) => { cell.evidence.managedStartup = failure; },
+              });
               break;
             } catch (error) {
-              cell.evidence.managedStartup = output.replaceAll(runtime.root, "<private>");
               if (attempt === 2 || !/EADDRINUSE|address.*in use/iu.test(output)) throw error;
               await bounded(managed.exited, { timeoutMs: 5000 });
             }
           }
-          const connection = await health();
           makeExecutor({ baseUrl, connection, artifactRoot: runtime.artifactRoot });
         } else {
           if (mode === "attached") await launchIndependent();
@@ -647,9 +681,10 @@ export async function runCell({ candidate, pin, mode, migration = false, caseIds
         startupError = error;
         // Diagnostic facade probe still uses the real native engine; it does not
         // bypass readiness for the product app or claim startup was successful.
-        if (!baseUrl || (!app && (mode === "socket-owned" || mode === "managed"))) await launchIndependent();
-        makeExecutor({ baseUrl, artifactRoot: runtime.artifactRoot });
-        throw error;
+        await preserveStartupFailure(error, async () => {
+          if (!baseUrl || (!app && (mode === "socket-owned" || mode === "managed"))) await launchIndependent();
+          makeExecutor({ baseUrl, artifactRoot: runtime.artifactRoot });
+        });
       }
     },
     "exact-prompt-continuation": async () => {
