@@ -33,8 +33,10 @@ It still checks durable completion, changed PID/generation, readiness, follow-up
 and ownership. This is not proof of live Slack or detached-worker exit.
 
 The manual **OpenCode compatibility** workflow runs this smoke on Linux and macOS
-(12 cells total). Windows native harness runs are outside the current release
-scope, not a passing result. It does not run automatically on PRs. Select its
+(12 cells total) by default. Its optional `windows_readiness` input runs only
+Windows package and Managed 2.2.5 native smoke instead; see
+[dispatch instructions](../CONTRIBUTING.md#development). Windows remains outside
+the current release scope. No native runs happen automatically on PRs. Select its
 `full_qualification` input for the broad four-pin deterministic matrix with
 migration; locally use `npm run test:engines -- --migration`.
 The release platform gate requires Linux/macOS evidence, not Windows; all other
@@ -52,7 +54,7 @@ No smoke result authorizes a release, version bump, publish or production change
 | --- | --- | --- |
 | Linux | Smoke by default; broad matrix opt-in | Required; missing evidence blocks qualification |
 | macOS | Smoke by default; broad matrix opt-in | Required; missing evidence blocks qualification |
-| Windows | — (not run) | — (outside current native scope) |
+| Windows | Optional Managed 2.2.5 readiness only | — (outside current native scope) |
 
 This is a scope table, not a passing-results matrix. Windows unit/package checks
 can be run locally on Windows. Historical Windows failures, including the
