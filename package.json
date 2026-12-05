@@ -50,7 +50,7 @@
     "@opencode/client": "2.0.29",
     "@slack/web-api": "7.19.0",
     "chat": "4.43.0",
-    "cross-spawn": "7.0.6",
+    "cross-spawn": "7.1.2",
     "luxon": "3.7.2",
     "zod": "4.6.7"
   }
