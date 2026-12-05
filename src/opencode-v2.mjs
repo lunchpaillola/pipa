@@ -39,7 +39,10 @@ export function createV2Adapter(options) {
   function finishFirstResponse(observer) {
     if (observer.firstResponseWaiter && observer.initialInteractionsOnly) {
       observer.interactionRevision++;
-      for (const entry of observer.interactions.values()) settle(entry);
+      for (const entry of observer.interactions.values()) {
+        entry.external = true;
+        entry.settled.resolve();
+      }
       observer.interactions.clear();
     }
     observer.firstResponseWaiter = undefined;

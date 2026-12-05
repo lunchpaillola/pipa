@@ -128,11 +128,11 @@ export async function startPipa(options = {}) {
       });
     }
     let denied = false;
-    async function authorizeInteraction() {
+    async function authorizeInteraction(isObsolete = () => false) {
       try {
         return await authorize();
       } catch (error) {
-        if (!isDispatch || !delivering) {
+        if ((!isDispatch || !delivering) && !isObsolete()) {
           denied = error instanceof RoutineDeniedError;
           await abort(error);
         }
@@ -167,9 +167,11 @@ export async function startPipa(options = {}) {
         onInteraction: async (interaction) => {
           const target = await interactionThread();
           if (!target || interaction.signal.aborted) return { type: "cancelled" };
+          let expired = false;
+          if (!isDispatch && firstDelivery) interaction.settled?.then(() => { expired = true; });
           return interactions.onInteraction({
             thread: target,
-            authorize: authorizeInteraction,
+            authorize: () => authorizeInteraction(() => !isDispatch && firstDelivery && (delivering || expired)),
             ...(isDispatch && firstDelivery ? { resolveThread: interactionThread, reauthorizeSubmission: true } : {}),
             loadAllowedUserIds: async (current) => (isDispatch ? current : await loadConfig(paths.config)).allowedSlackUserIds ?? [],
           }, interaction);
@@ -745,6 +747,7 @@ export function createPendingInteractions(allowedUserIds = []) {
     const entry = pending.get(token);
     if (!entry) return;
     if ((event.threadId ?? event.thread?.id) !== entry.threadId) return;
+    if (entry.busy || entry.decision !== undefined) return;
     if (!await canRespond(entry, event.user)) return;
     if (entry.busy || entry.decision !== undefined) return;
     if (event.actionId === `pipa_details_${entry.token}`) {
@@ -811,8 +814,9 @@ export function createPendingInteractions(allowedUserIds = []) {
     const entry = pending.get(String(event.privateMetadata ?? "").split(".")[0]);
     if (!entry) return;
     if (event.relatedThread?.id !== entry.threadId) return;
-    if (!await canRespond(entry, event.user)) return;
     if (entry.busy || entry.decision !== undefined || !["question", "form"].includes(entry.type)) return;
+    if (!await canRespond(entry, event.user)) return;
+    if (entry.busy || entry.decision !== undefined) return;
     if (event.privateMetadata !== `${entry.token}.${entry.questionIndex}`) return;
     const question = currentQuestion(entry);
     if (question.unsupported || question.completed || question.url || !(question.custom || question.numbered || !question.options?.length)) return;

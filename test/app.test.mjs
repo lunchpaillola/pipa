@@ -2967,6 +2967,70 @@ for (const [backgroundResponses, threadTs] of [[false, null], [true, null], [tru
   assert.deepEqual(posts, [...expected, { id: conversationKey, payload: { markdown: "continued" } }]);
 });
 
+for (const early of [false, true]) test(early ? "a routine still aborts on a valid early control denial" : "a completed routine ignores stale controls even while card deletion is held", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-card-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home, allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] };
+  const routine = normalizeRoutine({ id: "scheduled", prompt: "work", schedule: { type: "once", at: "2026-08-29T13:00:00Z" }, timezone: "UTC", destination: { channelId: "C1", threadTs: "1.0" } }, "2026-08-29T12:00:00Z");
+  await writePrivateJson(paths.config, config);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const result = Promise.withResolvers(), started = Promise.withResolvers(), settled = Promise.withResolvers(), release = Promise.withResolvers();
+  const cards = [], posts = [];
+  const thread = slackInteractionThread({ posted: cards });
+  let execute, action, modalSubmit, deleting = false, aborted = 0;
+  thread.adapter.webClient.chat.delete = async () => { deleting = true; await release.promise; };
+  thread.post = async (value) => { posts.push(value); return { id: "2.0" }; };
+  const app = await startPipa({
+    paths, config, routinesEnabled: true,
+    createRoutineScheduler(options) { execute = options.execute; return { start() {}, stop() {}, async drain() {} }; },
+    chat: { onNewMention() {}, onSubscribedMessage() {}, onAction(handler) { action = handler; }, onModalSubmit(_, handler) { modalSubmit = handler; }, thread: () => thread, async initialize() {}, async shutdown() {} },
+    checkSlackToken: async () => ({}),
+    sessionStore: { keys: () => [], get: () => "ses_routine", set: async () => {} },
+    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, async runTurn(input) { input.onSession("ses_routine"); started.resolve(input); return result.promise; } },
+  });
+  t.after(async () => { settled.resolve(); release.resolve(); result.resolve({ sessionId: "ses_routine", text: "done" }); await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const controller = new AbortController();
+  const run = execute(routine, { signal: controller.signal, abort(reason) { aborted++; controller.abort(reason); } });
+  const input = await started.promise;
+  let submissions = 0;
+  const control = input.onInteraction({ type: "form", sessionId: "ses_routine", request: { id: "frm_routine", fields: [{ key: "name", type: "string", required: true }] }, signal: new AbortController().signal, settled: settled.promise, submit: async () => { submissions++; } });
+  await waitFor(() => cards.length === 1);
+  const custom = slackAction(cards[0], "pipa_custom_");
+  let modal;
+  const click = () => action({ actionId: custom.action_id, value: custom.value, threadId: thread.id, user: { userId: "U1" }, openModal: async value => { modal = value; } });
+  await click();
+  assert.ok(modal);
+  await writePrivateJson(paths.config, { ...config, allowedSlackChannelIds: ["C999"] });
+  if (early) {
+    await click();
+    assert.equal(aborted, 1);
+    const denied = assert.rejects(run);
+    result.resolve({ sessionId: "ses_routine", text: "done" });
+    await denied;
+    settled.resolve();
+    release.resolve();
+    await control;
+    return;
+  }
+  const lateAuthorization = click();
+  settled.resolve();
+  await lateAuthorization;
+  assert.equal(aborted, 0, "a denial finishing after native cutoff must not abort while the executor is still returning its result");
+  await writePrivateJson(paths.config, config);
+  result.resolve({ sessionId: "ses_routine", text: "done" });
+  assert.equal((await run).status, "succeeded");
+  await waitFor(() => deleting);
+  await writePrivateJson(paths.routines, { version: 1, routines: [{ ...routine, status: "completed", nextRunAt: null }] });
+  await click();
+  await modalSubmit({ privateMetadata: modal.privateMetadata, relatedThread: thread, user: { userId: "U1" }, values: { answer: "late" } });
+  assert.equal(aborted, 0);
+  assert.equal(submissions, 0);
+  await input.onResponse({ text: "still continuing" }, new AbortController().signal);
+  assert.deepEqual(posts, [{ markdown: "done" }, { markdown: "still continuing" }]);
+  release.resolve();
+  await control;
+});
+
 test("routine scheduler distinguishes unavailable config from a disallowed destination", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-app-"));
   const paths = pipaPaths(home);

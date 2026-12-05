@@ -298,10 +298,13 @@ for (const boundary of ["form cancellation", "permission rejection", "interrupt"
     f.globalEvent("form.created", { form });
   }
   await until(() => card);
+  let expired = false;
+  void card.settled.then(() => { expired = true; });
   const submission = card.submit({ type: usePermission ? "reject" : "stop" });
   await until(() => held);
   f.reply("ses_one", "msg_expiring_first", "First routine result");
   assert.equal(await first, "First routine result");
+  assert.equal(expired, true, "the routine card must expire before the held native acknowledgement");
   let nextResult;
   const next = f.adapter.execute(f.input("ses_one", {
     prompt: "Continue Slack session", waitForFirstResponse: true, onResponse() {},
