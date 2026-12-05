@@ -12,11 +12,10 @@ export function createV1Adapter({ request, baseUrl, fetchImpl, headers, pollInte
         if (!provider?.models || typeof provider.models !== "object" || Array.isArray(provider.models)) throw new Error("Invalid provider models.");
         return Object.entries(provider.models).map(([id, model]) => {
           const selected = normalizeModel({ providerID: provider.id, modelID: model?.id ?? id });
-          return { providerID: selected.providerID, id: selected.modelID, name: typeof model?.name === "string" ? model.name : id, variants: ["default"] };
+          return { providerID: selected.providerID, id: selected.modelID, name: typeof model?.name === "string" ? model.name : id };
         });
       });
-      const selected = models.find((model) => catalog.default?.[model.providerID] === model.id);
-      return { models, defaultModel: selected ? { providerID: selected.providerID, id: selected.id, variant: "default" } : null };
+      return { models };
     },
     async resolveSession(sessionId, workingDirectory, controller) {
       let messages = [];

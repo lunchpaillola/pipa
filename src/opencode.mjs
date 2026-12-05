@@ -310,9 +310,7 @@ export function createOpenCodeExecutor(options = {}) {
     get capabilities() { return capabilities; },
     ready,
     runTurn,
-    async listModels(input = {}) {
-      const flat = typeof input === "string";
-      const { workingDirectory, signal } = flat ? { workingDirectory: input } : input;
+    async listModels({ workingDirectory, signal } = {}) {
       if (stopReason) throw stopReason;
       const controller = new AbortController();
       const abort = () => controller.abort(signal.reason);
@@ -326,7 +324,7 @@ export function createOpenCodeExecutor(options = {}) {
         if (!capabilities.backgroundResponses) timer = setTimeout(() => controller.abort(new Error("Model discovery timed out.")), 30_000);
         const catalog = await abortable(adapter.listModels(workingDirectory, controller.signal), controller.signal);
         controller.signal.throwIfAborted();
-        return flat ? catalog.models.map((model) => ({ providerID: model.providerID, modelID: model.id, name: model.name })) : catalog;
+        return catalog;
       } finally {
         clearTimeout(timer);
         controller.abort();
