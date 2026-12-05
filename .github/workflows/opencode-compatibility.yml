@@ -1,42 +1,31 @@
 name: OpenCode compatibility
-
 on:
   workflow_dispatch:
-    inputs:
-      full_qualification:
-        description: Collect the broad deterministic matrix and migration (not release certification)
-        type: boolean
-        default: false
-
 permissions:
   contents: read
-
 jobs:
-  engines:
-    timeout-minutes: 40
+  windows-comparison:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # Windows native harness is outside the current release scope; unit/package CI remains.
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        ref: [c4b6a316fc944a7acc8380b8ff810be9686ef9d6, c25836091dd4cb81c3b0e91cb94097cb43a26349]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: node --test scripts/verification/self-check.mjs
-      # Two pins x three modes: 24 journey observations per host, no provider secrets.
-      - if: ${{ !inputs.full_qualification }}
-        run: npm run test:beta -- --report=beta-smoke.json
-      - if: ${{ inputs.full_qualification }}
-        run: npm run test:engines -- --migration --gate=deterministic --report=opencode-compatibility.json
-      - uses: actions/upload-artifact@v4
+      - id: install
+        run: npm ci
+      - run: npm ls cross-spawn ws
+      - run: npm run test:pack
+      - name: Verify native Managed startup, restart and stop
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:beta -- --pins=2.2.5 --modes=managed --report=windows-native.json
+      - name: Record fixture startup diagnostics
         if: always()
-        with:
-          name: opencode-compatibility-${{ matrix.os }}
-          path: |
-            beta-smoke.json
-            opencode-compatibility.json
+        run: node -e "const fs=require('node:fs'); if(fs.existsSync('windows-native.json')) {const r=JSON.parse(fs.readFileSync('windows-native.json')); for(const c of r.cells) console.log(JSON.stringify({cases:c.cases.map(({id,status,observed})=>({id,status,observed})),managedStartup:c.evidence?.managedStartup,cleanup:c.cleanup},null,2));}"
