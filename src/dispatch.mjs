@@ -53,8 +53,10 @@ export async function startDispatchEndpoint(dispatch, generation, paths = pipaPa
           { actor: "owner", ...(tasks.runRef ? { runRef: tasks.runRef } : {}) })
         : await dispatch(tasks);
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(outcomes));
-    } catch {
-      response.writeHead(503).end();
+    } catch (error) {
+      if (taskRoute && /^(Task \d+ (is not Ready|not found)|Invalid Ready position|Only Ready tasks can be reordered|Unknown or stale task run reference|Use claim to move a task to Running)\.$/u.test(error.message)) {
+        response.writeHead(409, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
+      } else response.writeHead(503).end();
     }
   });
   const file = endpointFile(paths);
@@ -105,6 +107,7 @@ async function sendOwnerRequest(input, paths, route) {
     throw new Error("No active dispatch endpoint. Start the local Pipa Socket profile first.");
   }
   let response;
+  let taskError;
   try {
     // A batch can take longer than fetch's implicit response-header deadline.
     response = await new Promise((resolve, reject) => {
@@ -117,10 +120,11 @@ async function sendOwnerRequest(input, paths, route) {
     const chunks = [];
     for await (const chunk of response) chunks.push(chunk);
     if (response.statusCode === 200) return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (route === "/tasks" && response.statusCode === 409) taskError = JSON.parse(Buffer.concat(chunks).toString("utf8")).error;
   } catch {
     throw new Error(route === "/tasks" ? "Task connection failed; check whether the change was saved before retrying." : "Dispatch connection failed; check whether any tasks ran before retrying.");
   }
-  if (route === "/tasks") throw new Error(response.statusCode === 400 ? "Invalid task request." : "The local Pipa Socket profile did not accept this task request.");
+  if (route === "/tasks") throw new Error(taskError ?? (response.statusCode === 400 ? "Invalid task request." : "The local Pipa Socket profile could not complete the task request."));
   if (response.statusCode === 400) throw new Error("Provide a non-empty JSON array of dispatch tasks.");
   throw new Error("The local Pipa Socket profile did not accept this batch.");
 }

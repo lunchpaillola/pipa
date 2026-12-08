@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createTaskService } from "../src/task-service.mjs";
+import { createTaskService, taskSigningKey } from "../src/task-service.mjs";
 import { createTaskStore } from "../src/tasks.mjs";
 
 test("task run references attach distinct session histories without authorizing callers", async (t) => {
@@ -22,4 +22,22 @@ test("task run references attach distinct session histories without authorizing 
   const update = await call("comment", { id: results[1].id, input: { text: "report ready" } }, b);
   assert.equal(update.comments[0].author, "session-b");
   await assert.rejects(createTaskService(store).task({ action: "list" }, { actor: "owner", runRef: a }), /stale/);
+});
+
+test("profile replacement retains attribution and stopping drains accepted mutations", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "task-replace-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const file = path.join(home, "task-key.json");
+  const wait = Promise.withResolvers();
+  const service = createTaskService({ add: () => wait.promise }, await taskSigningKey(file));
+  const ref = service.reference("continued-session");
+  const pending = service.task({ action: "add" }, { actor: "owner", runRef: ref });
+  const closed = service.close();
+  await assert.rejects(service.task({ action: "add" }, { actor: "owner" }), /stopping/);
+  assert.equal(await Promise.race([closed.then(() => false), Promise.resolve(true)]), true);
+  wait.resolve("written");
+  assert.equal(await pending, "written");
+  await closed;
+  const replacement = createTaskService({ claim: (_, session) => session }, await taskSigningKey(file));
+  assert.equal(await replacement.task({ action: "claim" }, { actor: "owner", runRef: ref }), "continued-session");
 });

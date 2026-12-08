@@ -1,8 +1,24 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { writePrivateJson } from "./state.mjs";
+
+export async function taskSigningKey(file) {
+  try {
+    const key = JSON.parse(await readFile(file, "utf8"));
+    if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid private task key.");
+    return key;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    const key = randomBytes(32).toString("hex");
+    await writePrivateJson(file, key);
+    return key;
+  }
+}
 
 // Run references attribute owner-authorized CLI calls; they grant no access.
-export function createTaskService(store) {
-  const key = randomBytes(32);
+export function createTaskService(store, key = randomBytes(32)) {
+  let closing = false;
+  const active = new Set();
   const sign = (id) => createHmac("sha256", key).update(id).digest("base64url");
   function reference(id) { return `${id}.${sign(id)}`; }
   async function task({ action, id, input }, { actor, runRef }) {
@@ -22,5 +38,17 @@ export function createTaskService(store) {
       default: throw new Error("Unknown task action.");
     }
   }
-  return { task, reference };
+  return {
+    reference,
+    async task(...args) {
+      if (closing) throw new Error("Task service is stopping.");
+      const operation = task(...args);
+      active.add(operation);
+      try { return await operation; } finally { active.delete(operation); }
+    },
+    close() {
+      closing = true;
+      return Promise.allSettled(active);
+    },
+  };
 }

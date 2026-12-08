@@ -99,7 +99,15 @@ test("invalid inputs and corrupt storage fail without overwriting data", async (
   await assert.rejects(store.edit(1, { sessionId: "fake" }), /sessionId/);
   await assert.rejects(store.edit(1, { position: 2 }), /position/i);
   await assert.rejects(store.comment(1, { text: "" }), /text/i);
-  for (const bad of ["{", "{}", '{"nextId":1,"tasks":[],"readyOrder":[99]}']) {
+  const valid = JSON.parse(await readFile(file, "utf8"));
+  const second = await store.add({ title: "Second", status: "Ready" });
+  const legacy = JSON.parse(await readFile(file, "utf8"));
+  legacy.readyOrder = [second.id, 1];
+  for (const bad of ["{", "{}", '{"nextId":1,"tasks":[],"readyOrder":[99]}',
+    JSON.stringify(legacy),
+    JSON.stringify({ ...valid, tasks: [valid.tasks[0], valid.tasks[0]] }),
+    JSON.stringify({ ...valid, tasks: [{ ...valid.tasks[0], status: "Running" }] }),
+    JSON.stringify({ ...valid, tasks: [{ ...valid.tasks[0], sessionId: "unexpected" }] })]) {
     await writeFile(file, bad);
     await assert.rejects(store.list(), /Could not read Pipa tasks/);
     await assert.rejects(store.add({ title: "Never" }), /Could not read Pipa tasks/);
@@ -124,11 +132,31 @@ test("Inbox captures work; explicit Ready add commits once and Inbox promotion a
   const approved = await store.add({ title: "Approved", status: "Ready" });
   assert.equal(approved.status, "Ready");
   assert.equal(writes, 2);
-  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).readyOrder, [approved.id]);
+  const persisted = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(Object.keys(persisted).sort(), ["nextId", "tasks"]);
+  assert.deepEqual(persisted.tasks.map((task) => task.status), ["Inbox", "Ready"]);
   assert.deepEqual(approved.history.map((event) => event.status), ["Ready"]);
   await store.edit(remembered.id, { status: "Ready" });
   assert.deepEqual((await store.list()).map((task) => task.id), [approved.id, remembered.id]);
   assert.equal((await store.claim(null, "session-a")).id, approved.id);
+});
+
+test("Ready positions preserve other tasks' relative order and persist across reload", async (t) => {
+  const file = await fixture(t);
+  const store = createTaskStore(file);
+  await store.add({ title: "A", status: "Ready" });
+  await store.add({ title: "B" });
+  await store.add({ title: "C", status: "Ready" });
+  await store.add({ title: "D" });
+  await store.add({ title: "E", status: "Ready" });
+  await store.edit(1, { position: 3 });
+  await store.edit(5, { position: 1 });
+  assert.deepEqual((await createTaskStore(file).list()).map((task) => task.id), [5, 3, 1, 2, 4]);
+  await store.edit(2, { status: "Ready", position: 2 });
+  assert.deepEqual((await store.list()).map((task) => task.id), [5, 2, 3, 1, 4]);
+  assert.equal((await store.claim(3, "named")).id, 3);
+  assert.equal((await store.claim(null, "next")).id, 5);
+  assert.equal((await store.claim(null, "next-again")).id, 2);
 });
 
 test("manual owner claim is distinct from verified native session and survives reload", async (t) => {

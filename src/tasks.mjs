@@ -22,9 +22,9 @@ function checkFields(input, allowed) {
 async function loadTasks(file) {
   try {
     const state = JSON.parse(await readFile(file, "utf8"));
-    if (!state || !Array.isArray(state.tasks) || !Array.isArray(state.readyOrder) || !Number.isSafeInteger(state.nextId) || state.nextId < 1) throw new Error("invalid task state");
+    if (!state || !Array.isArray(state.tasks) || !Number.isSafeInteger(state.nextId) || state.nextId < 1) throw new Error("invalid task state");
+    if (Object.hasOwn(state, "readyOrder")) throw new Error("unsupported legacy Ready order");
     const ids = new Set();
-    const ready = new Set();
     for (const task of state.tasks) {
       if (!task || !Number.isSafeInteger(task.id) || task.id < 1 || task.id >= state.nextId || ids.has(task.id)
         || !statuses.includes(task.status) || !nonempty(task.title) || typeof task.description !== "string"
@@ -36,12 +36,10 @@ async function loadTasks(file) {
         || (task.status === "Running" && task.sessionId === null && task.owner === null)
         || (["Inbox", "Ready"].includes(task.status) && (task.sessionId !== null || task.owner !== null))) throw new Error("invalid task record");
       ids.add(task.id);
-      if (task.status === "Ready") ready.add(task.id);
     }
-    if (state.readyOrder.length !== ready.size || new Set(state.readyOrder).size !== ready.size || !state.readyOrder.every((id) => ready.has(id))) throw new Error("invalid Ready order");
     return state;
   } catch (error) {
-    if (error?.code === "ENOENT") return { nextId: 1, tasks: [], readyOrder: [] };
+    if (error?.code === "ENOENT") return { nextId: 1, tasks: [] };
     throw new Error(`Could not read Pipa tasks: ${error.message}`);
   }
 }
@@ -83,12 +81,11 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
         };
         record(task, { action: "add", status: task.status });
         state.tasks.push(task);
-        if (task.status === "Ready") state.readyOrder.push(task.id);
         return task;
       }, true);
     },
     list() {
-      return run((state) => [...state.readyOrder.map((id) => findTask(state, id)), ...state.tasks.filter((task) => task.status !== "Ready")]);
+      return run((state) => [...state.tasks.filter((task) => task.status === "Ready"), ...state.tasks.filter((task) => task.status !== "Ready")]);
     },
     show(id) {
       return run((state) => findTask(state, id));
@@ -105,8 +102,10 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
         const nextStatus = status ?? task.status;
         if (Object.hasOwn(input, "position") && nextStatus !== "Ready") throw new Error("Only Ready tasks can be reordered.");
         if (nextStatus !== task.status) {
-          if (task.status === "Ready") state.readyOrder.splice(state.readyOrder.indexOf(id), 1);
-          if (nextStatus === "Ready") state.readyOrder.push(id);
+          if (nextStatus === "Ready") {
+            state.tasks.splice(state.tasks.indexOf(task), 1);
+            state.tasks.push(task);
+          }
           if (["Inbox", "Ready"].includes(nextStatus)) {
             task.sessionId = null;
             task.owner = null;
@@ -115,9 +114,11 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
           task.status = nextStatus;
         }
         if (Object.hasOwn(input, "position")) {
-          if (!Number.isSafeInteger(position) || position < 1 || position > state.readyOrder.length) throw new Error("Invalid Ready position.");
-          state.readyOrder.splice(state.readyOrder.indexOf(id), 1);
-          state.readyOrder.splice(position - 1, 0, id);
+          const ready = state.tasks.filter((entry) => entry.status === "Ready");
+          if (!Number.isSafeInteger(position) || position < 1 || position > ready.length) throw new Error("Invalid Ready position.");
+          const target = state.tasks.indexOf(ready[position - 1]);
+          state.tasks.splice(state.tasks.indexOf(task), 1);
+          state.tasks.splice(target, 0, task);
         }
         Object.assign(task, changes);
         if (Object.keys(changes).length || Object.hasOwn(input, "position")) record(task, { action: "edit", fields: [...Object.keys(changes), ...(position === undefined ? [] : ["position"])] });
@@ -136,11 +137,9 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
           if (!nonempty(attribution)) throw new Error("A verified session ID is required to claim a task.");
           sessionId = attribution;
         }
-        const selected = id ?? state.readyOrder[0];
-        if (selected === undefined) return null;
-        const task = findTask(state, selected);
-        if (task.status !== "Ready") throw new Error(`Task ${selected} is not Ready.`);
-        state.readyOrder.splice(state.readyOrder.indexOf(selected), 1);
+        const task = id == null ? state.tasks.find((entry) => entry.status === "Ready") : findTask(state, id);
+        if (!task) return null;
+        if (task.status !== "Ready") throw new Error(`Task ${id} is not Ready.`);
         task.status = "Running";
         task.sessionId = sessionId;
         task.owner = owner;
