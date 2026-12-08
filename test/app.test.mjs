@@ -15,7 +15,17 @@ import { createRoutineScheduler, normalizeRoutine } from "../src/routines.mjs";
 import { acquireInstanceLock, createManifest, createSessionStore, pipaPaths, writePrivateJson } from "../src/state.mjs";
 import { dispatchBatch, readDispatchFile, startDispatchEndpoint } from "../src/dispatch.mjs";
 
-const startPipa = (options) => startPipaRuntime({ routinesEnabled: false, ...(options.config && !options.paths ? { loadCurrentConfig: async () => options.config } : {}), ...options });
+const temporaryHomes = [];
+test.after(async () => {
+  await Promise.all(temporaryHomes.map(home => rm(home, { recursive: true, force: true })));
+});
+async function startPipa(options) {
+  if (options.paths) return startPipaRuntime({ routinesEnabled: false, ...options });
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-app-test-"));
+  temporaryHomes.push(home);
+  return startPipaRuntime({ routinesEnabled: false, loadCurrentConfig: async () => options.config,
+    ...options, paths: pipaPaths(home) });
+}
 const slackBotScopes = ["commands", "files:read", "app_mentions:read", "assistant:write", "channels:history", "channels:read", "chat:write", "groups:history", "groups:read", "reactions:write", "users:read", "files:write"];
 
 function slackForm(t, fields, submit = async () => {}, context = {}, interaction = {}) {
@@ -3262,8 +3272,8 @@ for (const startupTimeoutMs of [undefined, 60_000]) test(`aborting pending Chat 
   const entered = Promise.withResolvers();
   const events = [];
   const reason = new Error("cancel pending initialization");
-  const starting = startPipaRuntime({
-    signal: controller.signal, startupTimeoutMs,
+  const starting = startPipa({
+    routinesEnabled: true, signal: controller.signal, startupTimeoutMs,
     chat: { onNewMention() {}, onSubscribedMessage() {},
       initialize() { entered.resolve(); return new Promise(() => undefined); },
       async shutdown() { events.push("chat-stop"); } },

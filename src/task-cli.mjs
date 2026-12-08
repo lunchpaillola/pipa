@@ -5,7 +5,7 @@ const help = `Usage: pipa task <command> [--json]
   add --title <text> [--description <text>] [--category <text>] [--source <text>] [--status Inbox|Ready] [--result-link <url> ...]
   list
   show <id>
-  edit <id> [--title <text>] [--description <text>] [--category <text>] [--source <text>] [--status <status>] [--position <number>] [--result-link <url> ...]
+  edit <id> [--title <text>] [--description <text>] [--category <text>] [--source <text>] [--status <status>] [--position <number>] [--result-link <url> ... | --clear-result-links]
   claim [<id>|next]
   comment <id> --text <text>
 
@@ -16,7 +16,7 @@ is not an authenticated run reference. Results are returned as JSON.
 
 const editable = ["title", "description", "category", "source", "result-link"];
 const optionsByAction = {
-  add: [...editable, "status"], list: [], show: [], edit: [...editable, "status", "position"], claim: [], comment: ["text"],
+  add: [...editable, "status"], list: [], show: [], edit: [...editable, "status", "position", "clear-result-links"], claim: [], comment: ["text"],
 };
 
 function invalid(message) {
@@ -33,7 +33,7 @@ export async function taskCli(argv, io) {
   try {
     parsed = parseArgs({ args: argv.slice(1), allowPositionals: true, options: {
       json: { type: "boolean" }, "run-ref": { type: "string" },
-      ...Object.fromEntries(fields.map((key) => [key, { type: "string", ...(key === "result-link" ? { multiple: true } : {}) }])),
+      ...Object.fromEntries(fields.map((key) => [key, { type: key === "clear-result-links" ? "boolean" : "string", ...(key === "result-link" ? { multiple: true } : {}) }])),
     } });
   } catch { invalid("Invalid task options. See pipa task --help."); }
   const { values, positionals } = parsed;
@@ -49,7 +49,10 @@ export async function taskCli(argv, io) {
     for (const field of fields) {
       if (values[field] === undefined) continue;
       if (field === "result-link") input.resultLinks = values[field];
-      else if (field === "position") {
+      else if (field === "clear-result-links") {
+        if (values["result-link"]) invalid("Use either --result-link or --clear-result-links.");
+        input.resultLinks = [];
+      } else if (field === "position") {
         const position = Number(values[field]);
         if (!/^\d+$/u.test(values[field]) || !Number.isSafeInteger(position) || position < 1) invalid("A positive Ready position is required.");
         input.position = position;

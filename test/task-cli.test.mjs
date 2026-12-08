@@ -7,26 +7,30 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { startDispatchEndpoint, dispatchBatch, requestTask } from "../src/dispatch.mjs";
+import { createTaskService } from "../src/task-service.mjs";
+import { createTaskStore } from "../src/tasks.mjs";
 import { acquireInstanceLock, pipaPaths } from "../src/state.mjs";
 
 const cli = fileURLToPath(new URL("../bin/pipa.mjs", import.meta.url));
 const run = promisify(execFile);
 
-async function fixture(t) {
+async function fixture(t, real = false) {
   const home = await mkdtemp(path.join(os.tmpdir(), "pipa-task-cli-"));
   const paths = pipaPaths(home);
   const release = await acquireInstanceLock(paths.lock);
   const calls = [];
+  const file = path.join(paths.directory, "tasks.json");
+  const service = real ? createTaskService(createTaskStore(file)) : null;
   const stop = await startDispatchEndpoint(async (batch) => batch, release.identity.generation, paths, async (input, context) => {
     calls.push({ input, context });
-    return { id: 1 };
+    return service ? service.task(input, context) : { id: 1 };
   });
   t.after(async () => { await stop(); await release(); await rm(home, { recursive: true, force: true }); });
   const endpoint = JSON.parse(await readFile(path.join(paths.directory, "dispatch.json"), "utf8"));
   const post = (body, token = endpoint.token) => fetch(`http://127.0.0.1:${endpoint.port}/tasks`, {
     method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body),
   });
-  return { home, paths, calls, post, endpoint };
+  return { home, paths, calls, post, endpoint, service, file };
 }
 
 test("owner route shares auth but not dispatch payload cap or session authority", async (t) => {
@@ -67,4 +71,31 @@ test("external task CLI sends each command to the live owner endpoint", async (t
   const { stdout } = await run(process.execPath, [cli, "task", "claim", "1"], { env: { ...process.env, PIPA_HOME: home, PIPA_TASK_RUN_REF: "environment-reference" } });
   assert.ok(!stdout.includes("environment-reference"));
   assert.deepEqual(calls[6], { input: { action: "claim", id: 1 }, context: { actor: "owner", runRef: "environment-reference" } });
+});
+
+test("real task CLI persists session claims and clears links with useful validation errors", async (t) => {
+  const { home, service, file } = await fixture(t, true);
+  const invoke = async (...args) => {
+    const { stdout } = await run(process.execPath, [cli, "task", ...args, "--json"], { env: { ...process.env, PIPA_HOME: home, PIPA_TASK_RUN_REF: "" } });
+    return JSON.parse(stdout).result;
+  };
+  const rejects = (args, message) => assert.rejects(invoke(...args), error => {
+    assert.equal(error.code, 1);
+    assert.equal(JSON.parse(error.stdout).error.message, message);
+    return true;
+  });
+  await rejects(["add", "--title", "A", "--status", "secret-invalid"], "New task status must be Inbox or Ready.");
+  const task = await invoke("add", "--title", "A", "--status", "Ready", "--result-link", "https://example.com");
+  const id = String(task.id);
+  await rejects(["edit", id, "--status", "secret-invalid"], "Invalid task status.");
+  await rejects(["edit", id, "--clear-result-links", "--result-link", "https://example.org"], "Use either --result-link or --clear-result-links.");
+  assert.deepEqual((await invoke("show", id)).resultLinks, ["https://example.com"]);
+  assert.deepEqual((await invoke("edit", id, "--clear-result-links")).resultLinks, []);
+  const claimed = await invoke("claim", "next", "--run-ref", service.reference("ses_real"));
+  assert.equal(claimed.id, task.id);
+  assert.equal(claimed.status, "Running");
+  assert.equal(claimed.sessionId, "ses_real");
+  const persisted = JSON.parse(await readFile(file, "utf8")).tasks[0];
+  assert.deepEqual(persisted, claimed);
+  assert.equal(persisted.history.at(-1).sessionId, "ses_real");
 });

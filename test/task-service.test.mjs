@@ -34,7 +34,10 @@ test("profile replacement retains attribution and stopping drains accepted mutat
   const pending = service.task({ action: "add" }, { actor: "owner", runRef: ref });
   const closed = service.close();
   await assert.rejects(service.task({ action: "add" }, { actor: "owner" }), /stopping/);
-  assert.equal(await Promise.race([closed.then(() => false), Promise.resolve(true)]), true);
+  let drained = false;
+  closed.then(() => { drained = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false);
   wait.resolve("written");
   assert.equal(await pending, "written");
   await closed;
