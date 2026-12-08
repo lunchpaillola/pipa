@@ -15,6 +15,7 @@ import { PipaRestartingError, startOpenCodeServer } from "../src/opencode.mjs";
 import { createRoutine, deleteRoutine, editRoutine, loadRoutineState, requestRoutineRun } from "../src/routines.mjs";
 import { requestRestart, restartStatus, startRestartWatcher, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
 import { dispatchBatch, readDispatchFile, startDispatchEndpoint } from "../src/dispatch.mjs";
+import { taskCli } from "../src/task-cli.mjs";
 
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 
@@ -29,9 +30,10 @@ async function main(argv = process.argv.slice(2), io = { input: stdin, output: s
   if (command === "stop") return stop(io);
   if (command === "restart") return restart(argv.slice(1), io);
   if (command === "routine") return routine(argv.slice(1), io);
+  if (command === "task") return taskCli(argv.slice(1), io);
   if (command === "dispatch") return dispatch(argv.slice(1), io);
   if (command === "manifest") return manifest(argv.slice(1), io);
-  const usage = "Usage: pipa init | pipa start | pipa stop | pipa restart [--status] | pipa routine | pipa dispatch | pipa manifest | pipa --version";
+  const usage = "Usage: pipa init | pipa start | pipa stop | pipa restart [--status] | pipa routine | pipa task | pipa dispatch | pipa manifest | pipa --version";
   if (command === "--help" || command === "-h") return io.output.write(`${usage}\n`);
   throw new Error(usage);
 }
@@ -449,7 +451,7 @@ async function start(io) {
     } else {
       io.output.write("Waiting for OpenCode... Ctrl+C to stop.\n");
       app = await startPipa({ config, signal: startup.signal });
-      stopDispatch = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation);
+      stopDispatch = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, undefined, app.task);
       io.output.write(app.server.owned
         ? `Pipa started a private OpenCode server at ${app.server.baseUrl}.\n`
         : `Pipa is using the configured OpenCode server at ${app.server.baseUrl}.\n`);
@@ -508,7 +510,7 @@ main().catch(async (error) => {
   await reportRestartFailure();
   if (process.connected) process.disconnect();
   const message = error instanceof Error ? error.message : String(error);
-  if (process.argv.includes("--json")) process.stdout.write(`${JSON.stringify({ ok: false, error: { code: error?.code ?? "routine_error", message } })}\n`);
+  if (process.argv.includes("--json")) process.stdout.write(`${JSON.stringify({ ok: false, error: { code: error?.code ?? (process.argv[2] === "task" ? "task_error" : "routine_error"), message } })}\n`);
   else process.stderr.write(`Pipa failed: ${message}\n`);
   process.exitCode = 1;
 });

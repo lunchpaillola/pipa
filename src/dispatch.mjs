@@ -21,36 +21,44 @@ export async function readDispatchFile(file) {
 
 // The local profile owner can already run routines and OpenCode. No Slack
 // identity or credentials cross this endpoint.
-export async function startDispatchEndpoint(dispatch, generation, paths = pipaPaths()) {
+export async function startDispatchEndpoint(dispatch, generation, paths = pipaPaths(), task) {
   const token = randomUUID();
   const server = createServer(async (request, response) => {
-    if (request.method !== "POST" || request.url !== "/" || request.headers.authorization !== `Bearer ${token}`) {
+    if (request.method !== "POST" || (request.url !== "/" && !(request.url === "/tasks" && task)) || request.headers.authorization !== `Bearer ${token}`) {
       response.writeHead(404).end();
       return;
     }
+    const taskRoute = request.url === "/tasks";
     let tasks;
     try {
       const chunks = [];
       let bytes = 0;
       for await (const chunk of request.iterator({ destroyOnReturn: false })) {
         bytes += chunk.length;
-        if (bytes > maxBytes) {
+        if (!taskRoute && bytes > maxBytes) {
           response.writeHead(413, { connection: "close" }).end();
           return;
         }
         chunks.push(chunk);
       }
       tasks = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (!Array.isArray(tasks) || !tasks.length) throw new Error();
+      if (taskRoute ? !validTaskRequest(tasks) : !Array.isArray(tasks) || !tasks.length) throw new Error();
     } catch {
       response.writeHead(400).end();
       return;
     }
     try {
-      const outcomes = await dispatch(tasks);
+      const outcomes = taskRoute
+        ? await task({ action: tasks.action, ...(Object.hasOwn(tasks, "id") ? { id: tasks.id } : {}), ...(tasks.input ? { input: tasks.input } : {}) },
+          { actor: "owner", ...(tasks.runRef ? { runRef: tasks.runRef } : {}) })
+        : await dispatch(tasks);
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(outcomes));
-    } catch {
-      response.writeHead(503).end();
+    } catch (error) {
+      if (taskRoute && /^(Invalid task (status|title|description|category|source|resultLinks)|Invalid Ready position|Use claim to move a task to Running|New task status must be Inbox or Ready|A task title is required|Comment text is required)\.$/u.test(error.message)) {
+        response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
+      } else if (taskRoute && /^(Task \d+ (is not Ready|not found)|Only Ready tasks can be reordered|Unknown or stale task run reference)\.$/u.test(error.message)) {
+        response.writeHead(409, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
+      } else response.writeHead(503).end();
     }
   });
   const file = endpointFile(paths);
@@ -78,6 +86,14 @@ export async function startDispatchEndpoint(dispatch, generation, paths = pipaPa
 
 export async function dispatchBatch(input, paths = pipaPaths()) {
   if (Buffer.byteLength(input) > maxBytes) throw new Error("The dispatch file exceeds 1 MiB.");
+  return sendOwnerRequest(input, paths, "/");
+}
+
+export function requestTask(input, paths = pipaPaths()) {
+  return sendOwnerRequest(JSON.stringify(input), paths, "/tasks");
+}
+
+async function sendOwnerRequest(input, paths, route) {
   let endpoint;
   try {
     endpoint = JSON.parse(await readFile(endpointFile(paths), "utf8"));
@@ -93,10 +109,11 @@ export async function dispatchBatch(input, paths = pipaPaths()) {
     throw new Error("No active dispatch endpoint. Start the local Pipa Socket profile first.");
   }
   let response;
+  let taskError;
   try {
     // A batch can take longer than fetch's implicit response-header deadline.
     response = await new Promise((resolve, reject) => {
-      const pending = request({ host: "127.0.0.1", port, method: "POST", agent: false,
+      const pending = request({ host: "127.0.0.1", port, method: "POST", path: route, agent: false,
         headers: { authorization: `Bearer ${token}`, "content-length": Buffer.byteLength(input) },
       }, resolve);
       pending.once("error", reject);
@@ -105,9 +122,32 @@ export async function dispatchBatch(input, paths = pipaPaths()) {
     const chunks = [];
     for await (const chunk of response) chunks.push(chunk);
     if (response.statusCode === 200) return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (route === "/tasks" && [400, 409].includes(response.statusCode) && chunks.length) taskError = JSON.parse(Buffer.concat(chunks).toString("utf8")).error;
   } catch {
-    throw new Error("Dispatch connection failed; check whether any tasks ran before retrying.");
+    throw new Error(route === "/tasks" ? "Task connection failed; check whether the change was saved before retrying." : "Dispatch connection failed; check whether any tasks ran before retrying.");
   }
+  if (route === "/tasks") throw new Error(taskError ?? (response.statusCode === 400 ? "Invalid task request." : "The local Pipa Socket profile could not complete the task request."));
   if (response.statusCode === 400) throw new Error("Provide a non-empty JSON array of dispatch tasks.");
   throw new Error("The local Pipa Socket profile did not accept this batch.");
+}
+
+function validTaskRequest(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).some((key) => !["action", "id", "input", "runRef"].includes(key))) return false;
+  if (Object.hasOwn(value, "runRef") && (typeof value.runRef !== "string" || !value.runRef)) return false;
+  const validId = Number.isSafeInteger(value.id) && value.id > 0;
+  const hasId = Object.hasOwn(value, "id");
+  const hasInput = Object.hasOwn(value, "input");
+  const fields = ["title", "description", "category", "source", "resultLinks"];
+  const validInput = (keys) => value.input && typeof value.input === "object" && !Array.isArray(value.input)
+    && Object.keys(value.input).every((key) => keys.includes(key));
+  switch (value.action) {
+    case "add": return !hasId && validInput([...fields, "status"]);
+    case "list": return !hasId && !hasInput;
+    case "show": return validId && !hasInput;
+    case "edit": return validId && validInput([...fields, "status", "position"]);
+    case "claim": return (validId || value.id === null) && !hasInput;
+    case "comment": return validId && validInput(["text"]);
+    default: return false;
+  }
 }

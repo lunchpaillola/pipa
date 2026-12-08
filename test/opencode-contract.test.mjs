@@ -235,7 +235,7 @@ for (const notice of ["delivered", "failed", "never settles"]) test(`Slack folde
   const handlers = {};
   const posts = [];
   const config = { botName: "Pipa", workingDirectory: runtime.workspace, slackBotToken: "xoxb-test", slackAppToken: "xapp-test" };
-  const app = await startPipa({ config, executor, routinesEnabled: false, loadCurrentConfig: async () => config,
+  const app = await startPipa({ config, paths: pipaPaths(runtime.home), executor, routinesEnabled: false, loadCurrentConfig: async () => config,
     checkSlackToken: async () => ({ ok: true }),
     sessionStore: { keys: () => [], get: () => "ses_contract", set: async () => undefined },
     slackFetch: async () => assert.fail("Folder recovery must not fetch Slack history"),

@@ -371,6 +371,23 @@ Use the running profile's `PIPA_HOME` (the parent of `.pipa`) for all commands. 
 
 ## Commands
 
+### Shared tasks (Socket profiles)
+
+`pipa task` reads and updates the running profile's private task list. Capturing an idea puts it in Inbox; add `--status Ready` when the work is approved for pickup.
+
+```sh
+pipa task add --title "Review onboarding feedback" --status Ready
+pipa task list
+pipa task claim         # next Ready task; use `claim 42` for a particular ID
+pipa task comment 42 --text "Summarized the three repeated questions."
+pipa task edit 42 --status Review
+pipa task show 42
+```
+
+Use the ID returned by `add`, not the row number. `edit ID --position 1` moves a Ready task to the front. `edit ID --clear-result-links` removes all result links. Claiming removes it from Ready order without launching an agent. To request a revision, comment on the task and mark it Ready again; its history stays with it. The list does not create a routine, retry interrupted work or restart Pipa.
+
+When a Pipa agent runs a task command, it uses its supplied run reference so the task records its OpenCode session. A manual CLI claim is attributed to the profile owner. This is provenance within a trusted local profile, not isolation between processes running as the same user.
+
 ```text
 pipa init       Configure Slack and the local working directory
 pipa start      Start the configured Slack runtime
@@ -378,6 +395,7 @@ pipa stop       Stop the running local Pipa process
 pipa restart [--channel <id> [--thread <ts>]]  Request a restart
 pipa restart --status  Check the latest restart
 pipa routine    Create and manage local scheduled routines
+pipa task       Capture, order, claim and update shared tasks
 pipa manifest   Print the current local Slack manifest template for an existing profile
 pipa --version  Print the installed version
 ```

@@ -9,6 +9,8 @@ import { richSlackReply } from "./slack-cards.mjs";
 import { formQuestion, textAnswer } from "./slack-forms.mjs";
 import { safeError } from "./errors.mjs";
 import { warnMissingSlackScopes } from "./slack-permissions.mjs";
+import { createTaskStore } from "./tasks.mjs";
+import { createTaskService, taskSigningKey } from "./task-service.mjs";
 import { checkOpenCodeConnection, createOpenCodeExecutor, MAX_ATTACHMENT_BYTES, parseOpenCodeVersion, PipaRestartingError, PipaStoppedError, runOpenCodeVersion, startSocketOpenCodeServer } from "./opencode.mjs";
 import { assertRoutineDestinationAllowed, createRoutineScheduler, loadRoutineState } from "./routines.mjs";
 
@@ -50,6 +52,7 @@ export async function startPipa(options = {}) {
   options.signal?.throwIfAborted();
   warnMissingSlackScopes(slackAuth, options.warn);
   const sessionStore = options.sessionStore ?? await createSessionStore(paths.sessions);
+  const tasks = createTaskService(createTaskStore(path.join(paths.directory, "tasks.json")), await taskSigningKey(path.join(paths.directory, "task-key.json")));
   options.signal?.throwIfAborted();
   const state = options.state ?? createMemoryState();
   const chat = options.chat ?? new Chat({
@@ -77,6 +80,7 @@ export async function startPipa(options = {}) {
     executor = options.executor ?? (options.createExecutor ?? createOpenCodeExecutor)({
       artifactRoot: path.join(config.workingDirectory, ".pipa", "artifacts"),
       baseUrl: server.baseUrl,
+      taskRunReference: tasks.reference,
       connection: server.connection,
     });
     await executor.ready?.(config.workingDirectory);
@@ -512,6 +516,7 @@ export async function startPipa(options = {}) {
 
   return {
     dispatch,
+    task: tasks.task,
     server: server ? { baseUrl: server.baseUrl, owned: server.owned } : null,
     async wait() {
       try {
@@ -540,6 +545,7 @@ export async function startPipa(options = {}) {
     async shutdown() {
       options.signal?.removeEventListener("abort", cancelled);
       stop();
+      await tasks.close();
       try {
         await withTimeout((async () => {
           await interactions.close();

@@ -263,7 +263,7 @@ export function createOpenCodeExecutor(options = {}) {
         if (slackTurn) artifactDirectory = await prepareArtifacts(selectedSessionId, workingDirectory, capabilities.backgroundResponses && !!onResponse);
 
         const text = await adapter.execute({ ...prepared, model: selectedModel, defaultModel: newThreadModel, workingDirectory, controller, prompt, files,
-          instructions: turnInstructions(contextEnvironment, artifactDirectory, richReply),
+          instructions: turnInstructions(contextEnvironment, artifactDirectory, richReply, options.taskRunReference?.(selectedSessionId)),
           beforeLocationRetry: (metadata, signal) => abortable(Promise.resolve(beforeLocationRetry?.(metadata, signal)), signal),
           onInteraction, onPermissionReplied, onPermissionsReconciled,
           ...(capabilities.backgroundResponses && onResponse ? {
@@ -497,10 +497,11 @@ async function stageAttachments(attachments, temporaryDirectory, useDataUrls, si
   return files;
 }
 
-function turnInstructions(contextEnvironment, artifactDirectory, richReply) {
+function turnInstructions(contextEnvironment, artifactDirectory, richReply, taskRunRef) {
   const context = Object.entries(contextEnvironment).filter(([, value]) => value !== undefined && value !== null && String(value));
   const instructions = ["For scheduling requests, consult `pipa routine --help`, convert timezone wording to an IANA timezone, preview first, show the normalized details, and create only after user confirmation."];
   instructions.push("When asked to dispatch an approved batch, consult `pipa dispatch --help` and run it on the Pipa host using its local profile. Supply a prompt and approved Slack channel per task. Keep long batches running in the background; if the connection drops, verify what ran before retrying. Do not relay dispatch commands through Slack.");
+  if (taskRunRef) instructions.push(`For work on the shared task list, use pipa task --help. Run task commands on the Pipa host with --run-ref ${taskRunRef} to link them to this session. Claim a Ready task before doing its work. If a named claim fails, do not start that work. Record progress and results on the same task.`);
   const messageTs = contextEnvironment.PIPA_CURRENT_SLACK_MESSAGE_TS;
   const restartCommand = contextEnvironment.PIPA_MESSAGE_CHANNEL === "slack" && contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID
     ? `pipa restart --channel ${contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID}${contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS ? ` --thread ${contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS}` : ""}`
