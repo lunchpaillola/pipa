@@ -4192,3 +4192,117 @@ async function waitFor(predicate) {
   }
   throw new Error("Timed out waiting for test condition.");
 }
+
+test("local task review shares native form and permission settlement with Slack", async () => {
+  const posted = [], updated = [];
+  const thread = slackInteractionThread({ posted, updated });
+  let task = { id: "task-1", status: "Running", sessionId: "ses_task" };
+  const controls = createPendingInteractions(["U1"], async () => [task]);
+  let permitted = true, rejectNative = true;
+  const context = { thread, authorize: async () => { if (!permitted) throw new Error("revoked"); } };
+  const decisions = [];
+  const request = { id: "frm_task", sessionID: "ses_task", title: "Setup", fields: [{ key: "count", type: "integer", required: true }] };
+  const signal = AbortSignal.timeout(5000);
+  const form = controls.onInteraction(context, { type: "form", sessionId: "ses_task", request, signal,
+    submit: async (value, authorize) => { assert.equal(await authorize(), true); if (rejectNative) throw new Error("native rejection"); decisions.push(value); } });
+  await waitFor(() => posted.length === 1);
+  assert.deepEqual(await controls.taskReview.list(), [{ taskId: task.id, type: "form", sessionId: task.sessionId, request }]);
+  const payload = { type: "form", sessionId: task.sessionId, requestId: request.id, decision: { type: "answer", answer: { count: 3 } } };
+  await assert.rejects(controls.taskReview.reply(task.id, { ...payload, requestId: "other" }), /no longer pending/u);
+  task = { ...task, status: "Done" };
+  assert.deepEqual(await controls.taskReview.list(), []);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  task = { ...task, status: "Review" };
+  permitted = false;
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  permitted = true;
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /rejected/u);
+  assert.equal((await controls.taskReview.list()).length, 1);
+  rejectNative = false;
+  await controls.taskReview.reply(task.id, payload);
+  assert.deepEqual(await form, payload.decision);
+  assert.deepEqual(decisions, [payload.decision]);
+  assert.match(JSON.stringify(updated), /Form submitted/u);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  const permission = controls.onInteraction(context, { type: "permission", sessionId: task.sessionId, signal,
+    request: { id: "per_task", action: "read", resources: ["test"] },
+    submit: async (value, authorize) => { assert.equal(await authorize(), true); decisions.push(value); } });
+  await waitFor(() => posted.length === 2);
+  const allow = slackAction(posted[1], "pipa_permission_once_");
+  await controls.taskReview.reply(task.id, { type: "permission", sessionId: task.sessionId, requestId: "per_task", decision: { type: "reject" } });
+  assert.deepEqual(await permission, { type: "reject" });
+  await controls.onAction({ actionId: allow.action_id, value: allow.value, threadId: thread.id, user: { userId: "U1" } });
+  assert.deepEqual(decisions, [payload.decision, { type: "reject" }]);
+  assert.deepEqual(await controls.taskReview.list(), []);
+  const external = Promise.withResolvers();
+  const expired = controls.onInteraction(context, { type: "form", sessionId: task.sessionId, request, signal, settled: external.promise,
+    submit: async () => { assert.fail("Externally settled request must not be submitted"); } });
+  await waitFor(() => posted.length === 3);
+  external.resolve();
+  assert.deepEqual(await expired, { type: "cancelled" });
+  assert.deepEqual(await controls.taskReview.list(), []);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+});
+
+test("task review omits ambiguous claims and settles queued and in-flight Slack cards", async () => {
+  const posted = [], updated = [];
+  const thread = slackInteractionThread({ posted, updated });
+  const postedReceipt = Promise.withResolvers();
+  thread.adapter.webClient.chat.postMessage = async message => {
+    posted.push(message);
+    return postedReceipt.promise;
+  };
+  const task = { id: "task-1", status: "Running", sessionId: "ses_task" };
+  const anotherTask = { ...task, id: "task-2", status: "Review" };
+  let tasks = [task];
+  const controls = createPendingInteractions(["U1"], async () => tasks);
+  const decisions = [];
+  const signal = AbortSignal.timeout(5000);
+  const context = { thread, authorize: async () => {} };
+  let ambiguousDuringSubmit = false;
+  const submit = async (value, authorize) => {
+    if (ambiguousDuringSubmit) tasks = [task, anotherTask];
+    if (authorize && !await authorize()) return false;
+    decisions.push(value);
+  };
+  const first = controls.onInteraction(context, { type: "permission", sessionId: task.sessionId, signal,
+    request: { id: "per_task", action: "read", resources: ["test"] }, submit });
+  await waitFor(() => posted.length === 1);
+  const second = controls.onInteraction(context, { type: "form", sessionId: task.sessionId, signal,
+    request: { id: "frm_task", title: "Setup", fields: [{ key: "count", type: "integer" }] }, submit });
+  const permission = { type: "permission", sessionId: task.sessionId, requestId: "per_task", decision: { type: "reply", reply: "once" } };
+  const form = { type: "form", sessionId: task.sessionId, requestId: "frm_task", decision: { type: "answer", answer: { count: 3 } } };
+  assert.deepEqual((await controls.taskReview.list()).map(item => item.request.id), ["per_task", "frm_task"]);
+  tasks = [task, anotherTask];
+  assert.deepEqual(await controls.taskReview.list(), []);
+  await assert.rejects(controls.taskReview.reply(task.id, permission), /no longer pending/u);
+  await assert.rejects(controls.taskReview.reply(anotherTask.id, form), /no longer pending/u);
+  assert.deepEqual(decisions, []);
+  tasks = [task];
+  ambiguousDuringSubmit = true;
+  await assert.rejects(controls.taskReview.reply(task.id, form), /no longer pending/u);
+  assert.deepEqual(decisions, []);
+  ambiguousDuringSubmit = false;
+  tasks = [task, { ...anotherTask, status: "Done" }];
+  await controls.taskReview.reply(task.id, form);
+  assert.deepEqual(await second, form.decision);
+  assert.equal(posted.length, 1, "a settled queued request must not post a Slack card");
+  await controls.taskReview.reply(task.id, permission);
+  assert.deepEqual(await controls.taskReview.list(), []);
+  postedReceipt.resolve({ ts: "2.0" });
+  assert.deepEqual(await first, permission.decision);
+  assert.equal(updated.length, 1, "the in-flight Slack card must be settled after posting");
+  const allow = slackAction(posted[0], "pipa_permission_once_");
+  await controls.onAction({ actionId: allow.action_id, value: allow.value, threadId: thread.id, user: { userId: "U1" } });
+  assert.deepEqual(decisions, [form.decision, permission.decision]);
+  assert.equal(posted.length, 1);
+  tasks = [task, anotherTask];
+  const slackOnly = controls.onInteraction(context, { type: "permission", sessionId: task.sessionId, signal,
+    request: { id: "per_slack", action: "read", resources: ["test"] }, submit });
+  await waitFor(() => posted.length === 2);
+  assert.deepEqual(await controls.taskReview.list(), []);
+  const slackAllow = slackAction(posted[1], "pipa_permission_once_");
+  await controls.onAction({ actionId: slackAllow.action_id, value: slackAllow.value, threadId: thread.id, user: { userId: "U1" } });
+  assert.deepEqual(await slackOnly, permission.decision);
+  assert.deepEqual(decisions, [form.decision, permission.decision, permission.decision]);
+});

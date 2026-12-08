@@ -275,6 +275,21 @@ Wait for readiness, then try the registered model command. The absence of a star
 
 To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTING.md](CONTRIBUTING.md). Never start a second Socket listener with a running installation's credentials.
 
+### Open the local task list
+
+With your local Socket profile already running, use `pipa task open` on the same
+computer. Pipa opens a private browser view of the existing task list. Add tasks
+to Inbox, edit and reorder Ready tasks, post comments, and respond to live,
+eligible OpenCode permissions, questions and forms. Refresh to see updates.
+This view does not launch agents, claim tasks or dispatch work.
+
+The view is served by the running profile on `127.0.0.1` and stops with it.
+If the browser cannot open automatically, the command prints a private local
+link; do not share it. The browser view fits phone-sized screens, but another
+phone or computer cannot reach your host's loopback address. Remote access,
+public tunnels and shared login are not provided. The link and browser access
+are valid only for the current running profile.
+
 ### Dispatch tasks in parallel
 
 Ask your bot to dispatch the approved tasks and specify where the results should

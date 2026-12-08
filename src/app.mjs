@@ -98,7 +98,7 @@ export async function startPipa(options = {}) {
     return executor.runTurn({ ...turn, ...prepared });
   } });
   let accepting = true;
-  const interactions = createPendingInteractions(config.allowedSlackUserIds);
+  const interactions = createPendingInteractions(config.allowedSlackUserIds, async () => accepting ? tasks.task({ action: "list" }, { actor: "owner" }) : []);
   const pendingReactions = new Map();
   const dispatches = new Set();
   const dispatchShutdown = new AbortController();
@@ -432,7 +432,7 @@ export async function startPipa(options = {}) {
     pending.push({ thread, message });
     pendingReactions.set(thread.id, pending);
     try {
-      const interactionContext = { thread };
+      const interactionContext = { thread, authorizeOwner: () => authorize() };
       const result = await runner.enqueue(thread.id, {
         prepareTurn: async (signal) => {
           const current = await authorize(signal);
@@ -517,6 +517,7 @@ export async function startPipa(options = {}) {
   return {
     dispatch,
     task: tasks.task,
+    taskReview: interactions.taskReview,
     server: server ? { baseUrl: server.baseUrl, owned: server.owned } : null,
     async wait() {
       try {
@@ -624,7 +625,7 @@ export function createPipaSlackAdapter(options, drainTimeoutMs = 3_000) {
   return adapter;
 }
 
-export function createPendingInteractions(allowedUserIds = []) {
+export function createPendingInteractions(allowedUserIds = [], listTasks = async () => []) {
   const pending = new Map();
   const permissionRequests = new Map();
   const tails = new Map();
@@ -644,20 +645,26 @@ export function createPendingInteractions(allowedUserIds = []) {
       threadId: context.thread.id,
       loadAllowedUserIds: context.loadAllowedUserIds,
       authorize: context.authorize,
+      authorizeOwner: context.authorizeOwner ?? context.authorize,
       native: typeof interaction.submit === "function",
     };
-    entry.choose = async (value, user) => {
+    entry.choose = async (value, user, authorizeOwner) => {
       if (entry.busy || entry.decision !== undefined) return;
       entry.busy = true;
       try {
-        const submitted = await interaction.submit?.(value, context.reauthorizeSubmission ? () => canRespond(entry, user) : undefined);
+        const submitted = await interaction.submit?.(value, authorizeOwner ?? (context.reauthorizeSubmission ? () => canRespond(entry, user) : undefined));
         if (submitted === false) return false;
-        if (!interaction.signal.aborted) entry.resolve(value);
+        if (!interaction.signal.aborted && entry.decision === undefined) {
+          if (authorizeOwner && entry.type === "question" && value.type === "answer") entry.answers = value.answers;
+          entry.resolve(value);
+          return true;
+        }
       } catch {
         if (entry.decision !== undefined || interaction.signal.aborted) return;
         entry.questionIndex = 0;
         entry.error = "OpenCode rejected or could not confirm this response. Edit your answer and retry.";
         await entry.message?.edit();
+        if (authorizeOwner) throw new Error(entry.error);
       } finally { entry.busy = false; }
     };
     const decision = new Promise((resolve, reject) => {
@@ -877,11 +884,48 @@ export function createPendingInteractions(allowedUserIds = []) {
     return !currentAllowedUserIds.length || currentAllowedUserIds.includes(userId);
   }
 
-  return { onInteraction, onPermissionReplied, onPermissionsReconciled, onAction, onCustomAnswer, close };
+  // This projection is for the already authenticated local profile owner only.
+  // Slack callbacks retain their separate Slack user and thread checks.
+  const isPending = entry => entry.native && entry.decision === undefined && !entry.busy && entry.requestId && entry.sessionId;
+  const attributedTask = (tasks, entry) => {
+    const matches = tasks.filter(task => ["Running", "Review"].includes(task.status) && task.sessionId === entry.sessionId);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const taskReview = {
+    async list() {
+      const tasks = await listTasks();
+      return [...pending.values()].filter(isPending).flatMap(entry => {
+        const task = attributedTask(tasks, entry);
+        return task ? [{ taskId: task.id, type: entry.type, sessionId: entry.sessionId, request: { ...entry.request, id: entry.requestId } }] : [];
+      });
+    },
+    async reply(taskId, { type, sessionId, requestId, decision }) {
+      const stale = () => new Error("This task request is no longer pending or eligible. Refresh and try again.");
+      const candidates = [...pending.values()].filter(entry => isPending(entry) && entry.type === type && entry.sessionId === sessionId && entry.requestId === requestId);
+      if (candidates.length !== 1) throw stale();
+      const entry = candidates[0];
+      const eligible = async () => {
+        try {
+          await entry.authorizeOwner?.();
+          return attributedTask(await listTasks(), entry)?.id === taskId && entry.decision === undefined;
+        } catch { return false; }
+      };
+      if (!await eligible() || !isPending(entry)) throw stale();
+      let value;
+      if (decision?.type === "reject") value = { type: "reject" };
+      else if (type === "permission" && decision?.type === "reply" && ["once", "always"].includes(decision.reply)) value = { type: "reply", reply: decision.reply };
+      else if (type === "form" && decision?.type === "answer" && decision.answer && typeof decision.answer === "object" && !Array.isArray(decision.answer)) value = { type: "answer", answer: decision.answer };
+      else if (type === "question" && decision?.type === "answer" && Array.isArray(decision.answers) && decision.answers.every(answers => Array.isArray(answers) && answers.every(answer => typeof answer === "string"))) value = { type: "answer", answers: decision.answers };
+      else throw new Error("Invalid OpenCode request decision.");
+      if (await entry.choose(value, undefined, eligible) !== true) throw stale();
+    },
+  };
+  return { onInteraction, onPermissionReplied, onPermissionsReconciled, onAction, onCustomAnswer, close, taskReview };
 }
 
 async function submit(entry, decision) {
-  if (entry.submitted) return;
+  // A card already being posted still needs settlement after its receipt arrives.
+  if (entry.submitted || !entry.message) return;
   entry.submitted = true;
   if (decision?.type === "cancelled" || decision?.type === "stopped") {
     await entry.message?.delete?.();
