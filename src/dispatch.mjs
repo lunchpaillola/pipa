@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import path from "node:path";
+import { startTaskView } from "./task-view.mjs";
 import { pipaPaths, readInstanceLock, verifyInstanceOwner, writePrivateJson } from "./state.mjs";
 
 const maxBytes = 1024 * 1024;
@@ -21,12 +22,23 @@ export async function readDispatchFile(file) {
 
 // The local profile owner can already run routines and OpenCode. No Slack
 // identity or credentials cross this endpoint.
-export async function startDispatchEndpoint(dispatch, generation, paths = pipaPaths(), task) {
+export async function startDispatchEndpoint(dispatch, generation, paths = pipaPaths(), task, taskView) {
+  let view;
+  let stopping = false;
   const token = randomUUID();
   const server = createServer(async (request, response) => {
-    if (request.method !== "POST" || (request.url !== "/" && !(request.url === "/tasks" && task)) || request.headers.authorization !== `Bearer ${token}`) {
+    if (request.method !== "POST" || (request.url !== "/" && !(request.url === "/tasks" && task) && !(request.url === "/task-view" && task && taskView)) || request.headers.authorization !== `Bearer ${token}`) {
       response.writeHead(404).end();
       return;
+    }
+    if (request.url === "/task-view") {
+      request.resume();
+      if (stopping) return response.writeHead(503).end();
+      try {
+        view ??= startTaskView(task, taskView);
+        const { url } = await view;
+        return response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ url }));
+      } catch { view = undefined; return response.writeHead(503).end(); }
     }
     const taskRoute = request.url === "/tasks";
     let tasks;
@@ -67,9 +79,10 @@ export async function startDispatchEndpoint(dispatch, generation, paths = pipaPa
     server.listen(0, "127.0.0.1", resolve);
   });
   const stop = async () => {
+    stopping = true;
     const timeout = setTimeout(() => server.closeAllConnections(), 15_000);
     try {
-      await new Promise((resolve) => server.close(resolve));
+      await Promise.all([new Promise((resolve) => server.close(resolve)), view?.then((started) => started.stop(), () => undefined)]);
     } finally {
       clearTimeout(timeout);
       await rm(file, { force: true });
@@ -91,6 +104,10 @@ export async function dispatchBatch(input, paths = pipaPaths()) {
 
 export function requestTask(input, paths = pipaPaths()) {
   return sendOwnerRequest(JSON.stringify(input), paths, "/tasks");
+}
+
+export function requestTaskView(paths = pipaPaths()) {
+  return sendOwnerRequest("", paths, "/task-view");
 }
 
 async function sendOwnerRequest(input, paths, route) {
@@ -124,8 +141,10 @@ async function sendOwnerRequest(input, paths, route) {
     if (response.statusCode === 200) return JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (route === "/tasks" && [400, 409].includes(response.statusCode) && chunks.length) taskError = JSON.parse(Buffer.concat(chunks).toString("utf8")).error;
   } catch {
+    if (route === "/task-view") throw new Error("Could not connect to the local task view launcher.");
     throw new Error(route === "/tasks" ? "Task connection failed; check whether the change was saved before retrying." : "Dispatch connection failed; check whether any tasks ran before retrying.");
   }
+  if (route === "/task-view") throw new Error("The local Pipa Socket profile could not open the task view.");
   if (route === "/tasks") throw new Error(taskError ?? (response.statusCode === 400 ? "Invalid task request." : "The local Pipa Socket profile could not complete the task request."));
   if (response.statusCode === 400) throw new Error("Provide a non-empty JSON array of dispatch tasks.");
   throw new Error("The local Pipa Socket profile did not accept this batch.");

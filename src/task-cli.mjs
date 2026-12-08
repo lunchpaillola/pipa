@@ -1,9 +1,10 @@
 import { parseArgs } from "node:util";
-import { requestTask } from "./dispatch.mjs";
+import { requestTask, requestTaskView } from "./dispatch.mjs";
 
 const help = `Usage: pipa task <command> [--json]
   add --title <text> [--description <text>] [--category <text>] [--source <text>] [--status Inbox|Ready] [--result-link <url> ...]
   list
+  open
   show <id>
   edit <id> [--title <text>] [--description <text>] [--category <text>] [--source <text>] [--status <status>] [--position <number>] [--result-link <url> ... | --clear-result-links]
   claim [<id>|next]
@@ -24,9 +25,19 @@ function invalid(message) {
   throw Object.assign(new Error(message), { code: "invalid_arguments" });
 }
 
-export async function taskCli(argv, io) {
+export async function taskCli(argv, io, openUrl) {
   const action = argv[0];
   if (!action || ["--help", "-h"].includes(action) || (argv.length === 2 && ["--help", "-h"].includes(argv[1]))) return io.output.write(help);
+  if (action === "open") {
+    if (argv.length !== 1) invalid("Usage: pipa task open");
+    const { url } = await requestTaskView();
+    // Never hand an arbitrary or externally supplied URL to a platform launcher.
+    if (typeof url !== "string" || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/open\/[0-9a-f]{64}$/u.test(url) || Number(new URL(url).port) > 65535) throw new Error("Invalid local task view URL.");
+    try { await openUrl(url); }
+    catch { io.output.write(`Could not open the browser. Open this private local link: ${url}\n`); return; }
+    io.output.write("Opened the local task view.\n");
+    return;
+  }
   if (!Object.hasOwn(optionsByAction, action)) invalid("Unknown task command. See pipa task --help.");
   const fields = optionsByAction[action];
   let parsed;

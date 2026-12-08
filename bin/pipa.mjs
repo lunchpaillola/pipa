@@ -30,7 +30,7 @@ async function main(argv = process.argv.slice(2), io = { input: stdin, output: s
   if (command === "stop") return stop(io);
   if (command === "restart") return restart(argv.slice(1), io);
   if (command === "routine") return routine(argv.slice(1), io);
-  if (command === "task") return taskCli(argv.slice(1), io);
+  if (command === "task") return taskCli(argv.slice(1), io, (url) => openUrl(url, true));
   if (command === "dispatch") return dispatch(argv.slice(1), io);
   if (command === "manifest") return manifest(argv.slice(1), io);
   const usage = "Usage: pipa init | pipa start | pipa stop | pipa restart [--status] | pipa routine | pipa task | pipa dispatch | pipa manifest | pipa --version";
@@ -390,7 +390,7 @@ async function confirm(prompt, output) {
   }
 }
 
-function openUrl(url) {
+function openUrl(url, waitForExit = false) {
   let command = "xdg-open";
   let args = [url];
   if (process.platform === "darwin") command = "open";
@@ -400,10 +400,17 @@ function openUrl(url) {
   }
   return new Promise((resolve, reject) => {
     const child = crossSpawn(command, args, { detached: true, stdio: "ignore" });
-    child.once("spawn", () => {
-      child.unref();
-      resolve();
-    });
+    if (waitForExit) {
+      child.once("exit", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error("Browser launcher failed."));
+      });
+    } else {
+      child.once("spawn", () => {
+        child.unref();
+        resolve();
+      });
+    }
     child.once("error", reject);
   });
 }
@@ -451,7 +458,10 @@ async function start(io) {
     } else {
       io.output.write("Waiting for OpenCode... Ctrl+C to stop.\n");
       app = await startPipa({ config, signal: startup.signal });
-      stopDispatch = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, undefined, app.task);
+      stopDispatch = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, undefined, app.task, {
+        list: async () => ({ tasks: await app.task({ action: "list" }, { actor: "owner" }), interactions: await app.taskReview.list() }),
+        reply: app.taskReview.reply,
+      });
       io.output.write(app.server.owned
         ? `Pipa started a private OpenCode server at ${app.server.baseUrl}.\n`
         : `Pipa is using the configured OpenCode server at ${app.server.baseUrl}.\n`);
