@@ -4242,6 +4242,12 @@ test("local task review shares native form and permission settlement with Slack"
   assert.deepEqual(await expired, { type: "cancelled" });
   assert.deepEqual(await controls.taskReview.list(), []);
   await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  const dismiss = controls.onInteraction(context, { type: "form", sessionId: task.sessionId, request, signal,
+    submit: async value => { assert.deepEqual(value, { type: "stop" }); } });
+  await waitFor(() => posted.length === 4);
+  await controls.taskReview.reply(task.id, { ...payload, decision: { type: "reject" } });
+  assert.deepEqual(await dismiss, { type: "stop" });
+  assert.match(JSON.stringify(updated.at(-1)), /Dismissed\./u);
 });
 
 test("task review omits ambiguous claims and settles queued and in-flight Slack cards", async () => {

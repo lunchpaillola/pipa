@@ -106,6 +106,41 @@ test('optional multiselect can clear its default and submit an explicit empty ar
   assert.deepEqual(JSON.parse(f.calls.find(c => c.method === 'POST').body).decision, { type: 'answer', answer: { choices: [] } });
 });
 
+test('inactive fields are disabled and untouched multiselects are omitted while cleared drafts survive refresh', async () => {
+  const tasks = [task(1, 'Running', 'Form task')];
+  const options = [{ label: 'A', value: 'a' }];
+  const f = fixture(tasks, [{ taskId: 1, type: 'form', sessionId: 'session', request: { id: 'request', fields: [
+    { key: 'show', type: 'boolean' },
+    { key: 'count', type: 'integer', when: [{ key: 'show', op: 'eq', value: true }] },
+    { key: 'untouched', type: 'multiselect', options },
+    { key: 'cleared', type: 'multiselect', options },
+  ] } }]);
+  await f.settle();
+  const form = () => f.flatten().find(n => n.tag === 'form' && n.children.some(c => c.textContent === 'Submit form'));
+  const groups = () => form().children.filter(n => n.tag === 'fieldset');
+  const input = index => groups()[index].querySelectorAll('input')[0];
+  assert.equal(groups()[1].hidden, true);
+  assert.equal(groups()[1].disabled, true);
+  input(0).checked = true;
+  form().oninput({ target: input(0) });
+  assert.equal(groups()[1].disabled, false);
+  input(1).value = '1.5';
+  input(1).valueAsNumber = 1.5;
+  input(0).checked = false;
+  form().oninput({ target: input(0) });
+  assert.equal(groups()[1].disabled, true);
+  input(3).checked = true;
+  form().oninput({ target: input(3) });
+  input(3).checked = false;
+  form().oninput({ target: input(3) });
+  tasks[0].description = 'Updated';
+  await f.tick();
+  assert.equal(groups()[1].disabled, true);
+  form().onsubmit({ preventDefault() {} });
+  await f.settle();
+  assert.deepEqual(JSON.parse(f.calls.find(c => c.method === 'POST').body).decision, { type: 'answer', answer: { cleared: [] } });
+});
+
 test('malformed or unsupported form is dismissible without blocking other requests or tasks', async () => {
   const f = fixture([task(1, 'Running', 'Form task'), task(2, 'Inbox', 'Other')], [
     { taskId: 1, type: 'form', sessionId: 'session', request: { id: 'bad', fields: [null] } },

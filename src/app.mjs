@@ -912,7 +912,7 @@ export function createPendingInteractions(allowedUserIds = [], listTasks = async
       };
       if (!await eligible() || !isPending(entry)) throw stale();
       let value;
-      if (decision?.type === "reject") value = { type: "reject" };
+      if (decision?.type === "reject") value = { type: type === "permission" ? "reject" : "stop" };
       else if (type === "permission" && decision?.type === "reply" && ["once", "always"].includes(decision.reply)) value = { type: "reply", reply: decision.reply };
       else if (type === "form" && decision?.type === "answer" && decision.answer && typeof decision.answer === "object" && !Array.isArray(decision.answer)) value = { type: "answer", answer: decision.answer };
       else if (type === "question" && decision?.type === "answer" && Array.isArray(decision.answers) && decision.answers.every(answers => Array.isArray(answers) && answers.every(answer => typeof answer === "string"))) value = { type: "answer", answers: decision.answers };

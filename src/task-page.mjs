@@ -178,6 +178,7 @@ function taskClient() {
               const equal = Array.isArray(value) ? value.includes(condition.value) : value === condition.value;
               return condition.op === 'eq' ? equal : !equal;
             });
+            group.disabled = group.hidden || group.style.display === 'none';
             if (group.hidden) continue;
             const value = read();
             if (value !== undefined) answers[spec.key] = value;
@@ -203,11 +204,18 @@ function taskClient() {
             const multiple = spec.type === 'multiselect';
             const options = spec.type === 'boolean' ? [{ label: 'Yes', value: true }, { label: 'No', value: false }] : spec.options ?? [];
             const get = choices(group, options, multiple, spec.type !== 'boolean' && (spec.custom || !options.length), 'f' + index, false, multiple && Array.isArray(spec.default) ? spec.default : []);
-            read = () => { const values = get(); return multiple ? values : values[0]; };
+            read = () => {
+              const values = get();
+              if (!multiple) return values[0];
+              if (values.length || Object.hasOwn(spec, 'default') || [...group.querySelectorAll('input')].some(input => input.dataset.touched)) return values;
+            };
           } else { el('p', 'This field is not supported. Dismiss the request or answer in OpenCode.', group); read = () => undefined; }
           entries.push({ spec, group, read });
         }
-        form.oninput = () => { try { effective(); } catch {} };
+        form.oninput = event => {
+          if (event?.target) event.target.dataset.touched = 'true';
+          try { effective(); } catch {}
+        };
         effective();
         submit(form, 'Submit form', () => {
           const answer = effective();
@@ -302,6 +310,10 @@ function taskClient() {
         const previous = previousFields.get(key);
         if (!previous) continue;
         const value = fieldValue(previous.node);
+        if (previous.node.dataset.touched) {
+          entry.node.dataset.touched = 'true';
+          changedForms.add(entry.form);
+        }
         if (value !== previous.initial) {
           if (['checkbox', 'radio'].includes(entry.node.type)) entry.node.checked = value;
           else entry.node.value = value;
