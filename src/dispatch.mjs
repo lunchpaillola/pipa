@@ -66,7 +66,9 @@ export async function startDispatchEndpoint(dispatch, generation, paths = pipaPa
         : await dispatch(tasks);
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(outcomes));
     } catch (error) {
-      if (taskRoute && /^(Task \d+ (is not Ready|not found)|Invalid Ready position|Only Ready tasks can be reordered|Unknown or stale task run reference|Use claim to move a task to Running)\.$/u.test(error.message)) {
+      if (taskRoute && /^(Invalid task (status|title|description|category|source|resultLinks)|Invalid Ready position|Use claim to move a task to Running|New task status must be Inbox or Ready|A task title is required|Comment text is required)\.$/u.test(error.message)) {
+        response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
+      } else if (taskRoute && /^(Task \d+ (is not Ready|not found)|Only Ready tasks can be reordered|Unknown or stale task run reference)\.$/u.test(error.message)) {
         response.writeHead(409, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
       } else response.writeHead(503).end();
     }
@@ -137,7 +139,7 @@ async function sendOwnerRequest(input, paths, route) {
     const chunks = [];
     for await (const chunk of response) chunks.push(chunk);
     if (response.statusCode === 200) return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (route === "/tasks" && response.statusCode === 409) taskError = JSON.parse(Buffer.concat(chunks).toString("utf8")).error;
+    if (route === "/tasks" && [400, 409].includes(response.statusCode) && chunks.length) taskError = JSON.parse(Buffer.concat(chunks).toString("utf8")).error;
   } catch {
     if (route === "/task-view") throw new Error("Could not connect to the local task view launcher.");
     throw new Error(route === "/tasks" ? "Task connection failed; check whether the change was saved before retrying." : "Dispatch connection failed; check whether any tasks ran before retrying.");

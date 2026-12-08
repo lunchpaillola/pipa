@@ -400,7 +400,7 @@ pipa task edit 42 --status Review
 pipa task show 42
 ```
 
-Use the ID returned by `add`, not the row number. `edit ID --position 1` moves a Ready task to the front. Claiming removes it from Ready order without launching an agent. To request a revision, comment on the task and mark it Ready again; its history stays with it. The list does not create a routine, retry interrupted work or restart Pipa.
+Use the ID returned by `add`, not the row number. `edit ID --position 1` moves a Ready task to the front. `edit ID --clear-result-links` removes all result links. Claiming removes it from Ready order without launching an agent. To request a revision, comment on the task and mark it Ready again; its history stays with it. The list does not create a routine, retry interrupted work or restart Pipa.
 
 When a Pipa agent runs a task command, it uses its supplied run reference so the task records its OpenCode session. A manual CLI claim is attributed to the profile owner. This is provenance within a trusted local profile, not isolation between processes running as the same user.
 
