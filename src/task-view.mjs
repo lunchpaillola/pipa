@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { constants } from "node:buffer";
 import { createServer } from "node:http";
 import { taskPage } from "./task-page.mjs";
 
@@ -22,9 +23,8 @@ function validReply(value) {
 // Separate listener and credentials: the browser never receives the owner dispatch token.
 export async function startTaskView(task, view) {
   const entry = randomBytes(32).toString("hex");
-  const session = randomBytes(32).toString("hex");
+  const sessions = new Set();
   let origin;
-  let cookie;
   let stopping = false;
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -34,12 +34,14 @@ export async function startTaskView(task, view) {
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(value));
     if (stopping || req.headers.host !== new URL(origin).host) return json(404, { error: "Not found." });
     if (req.method === "GET" && req.url === `/open/${entry}`) {
-      return res.writeHead(303, { location: "/", "set-cookie": `${cookie}; Path=/; HttpOnly; SameSite=Strict` }).end();
+      const session = randomBytes(32).toString("hex");
+      sessions.add(`Bearer ${session}`);
+      return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(taskPage(session));
     }
-    if (!req.headers.cookie?.split(";").some((item) => item.trim() === cookie)) return json(404, { error: "Not found. Run pipa task open." });
     if (req.method === "GET" && req.url === "/") return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(taskPage());
+    if (!sessions.has(req.headers.authorization)) return json(404, { error: "Not found. Run pipa task open." });
+    if ((req.headers.origin && req.headers.origin !== origin) || (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")) return json(403, { error: "Forbidden." });
     if (req.url === "/api/tasks" && req.method === "GET") {
-      if ((req.headers.origin && req.headers.origin !== origin) || (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")) return json(403, { error: "Forbidden." });
       try { return json(200, await view.list()); }
       catch { return json(503, { error: "Could not load tasks. Refresh and try again." }); }
     }
@@ -52,7 +54,16 @@ export async function startTaskView(task, view) {
     let input;
     try {
       const chunks = [];
+      let bytes = 0;
+      // JSON.parse needs a JavaScript string; UTF-8 can decode to one code unit per byte.
+      const tooLarge = () => {
+        res.setHeader("Connection", "close");
+        return json(413, { error: "Request exceeds the platform string limit." });
+      };
+      if (Number(req.headers["content-length"]) > constants.MAX_STRING_LENGTH) return tooLarge();
       for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        bytes += chunk.length;
+        if (bytes > constants.MAX_STRING_LENGTH) return tooLarge();
         chunks.push(chunk);
       }
       input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -73,7 +84,6 @@ export async function startTaskView(task, view) {
   });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   origin = `http://127.0.0.1:${server.address().port}`;
-  cookie = `pipa_task_${server.address().port}=${session}`;
   return {
     url: `${origin}/open/${entry}`,
     async stop() {

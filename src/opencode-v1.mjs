@@ -278,7 +278,7 @@ async function settleInteraction({ type, requestId, sessionId, request: interact
     settlement.uncertain = false;
     return true;
   };
-  const submit = async (decision) => {
+  const submit = async (decision, authorize) => {
     if (settlement.accepted) return;
     if (settlement.external) throw new Error("OpenCode request is already settled.");
     if (settlement.submitting) throw new Error("OpenCode response is already being submitted.");
@@ -289,7 +289,10 @@ async function settleInteraction({ type, requestId, sessionId, request: interact
     if (type === "question" && !["answer", "reject", "stop"].includes(decision?.type)) throw new Error("Invalid OpenCode question decision.");
     settlement.submitting = true;
     try {
-      if (settlement.uncertain && !await stillPending()) return;
+      if (settlement.uncertain && !await stillPending()) return false;
+      if (authorize && !await authorize()) return false;
+      if (settlement.external || settlement.observed) return false;
+      controller.signal.throwIfAborted();
       if (type === "permission") {
         await requestTurn(`/permission/${encodeURIComponent(requestId)}/reply`, { method: "POST", body: JSON.stringify({ reply }) }, workingDirectory, controller, [200, 204]);
         if (reply === "reject") onPermissionRejected?.();

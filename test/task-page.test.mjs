@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { taskPage } from '../src/task-page.mjs';
 
 // Tiny DOM boundary fixture: execute the actual inline page script, not a copy of its logic.
-function fixture(tasks, interactions = []) {
+function fixture(tasks, interactions = [], mutate) {
   class Node {
     constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.style = {}; this.value = ''; }
     append(node) { this.children.push(node); }
@@ -14,19 +14,30 @@ function fixture(tasks, interactions = []) {
     focus() { document.activeElement = this; }
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     click() { return this.onclick?.(); }
+    querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+    reset() { this.elements.title.value = ''; }
   }
   const list = new Node('div'), notice = new Node('p'), add = new Node('form'), refresh = new Node('button');
+  add.elements = { title: new Node('input') };
+  add.append(new Node('button'));
   const calls = [];
+  let heldRead;
   const document = { getElementById: id => ({ list, notice, add, refresh })[id], createElement: tag => new Node(tag), createTextNode: text => ({ textContent: text }) };
   const fetch = async (path, options) => {
     calls.push({ path, ...options });
+    if (options.method !== 'GET' && mutate) return mutate(path, options);
+    if (options.method === 'GET' && heldRead) {
+      const receipt = heldRead;
+      heldRead = undefined;
+      await receipt.promise;
+    }
     return { ok: true, json: async () => ({ tasks, interactions }) };
   };
   const script = taskPage().match(/<script>([\s\S]*?)<\/script>/)[1];
   let tick;
-  vm.runInNewContext(script, { document, fetch, URL, setInterval: callback => { tick = callback; } });
+  vm.runInNewContext(script, { document, fetch, URL, sessionStorage: { getItem: () => 'fixture-session' }, setInterval: callback => { tick = callback; } });
   const flatten = node => [node, ...(node.children ?? []).flatMap(flatten)];
-  return { list, calls, document, tick: () => tick(), flatten: () => flatten(list), settle: () => new Promise(resolve => setImmediate(resolve)) };
+  return { list, add, calls, document, holdRead: () => (heldRead = Promise.withResolvers()), tick: () => tick(), flatten: () => flatten(list), settle: () => new Promise(resolve => setImmediate(resolve)) };
 }
 const task = (id, status, title, extra = {}) => ({ id, status, title, description: '', comments: [], resultLinks: [], ...extra });
 
@@ -38,7 +49,9 @@ test('single static page orders sections and Ready rows, retains text and refuse
   assert.deepEqual(nodes.filter(n => n.tag === 'details' && n.dataset.id).map(n => n.children[0].textContent), ['Review task', '<img onerror=alert(1)>', 'Second', 'Inbox task']);
   assert.deepEqual(nodes.filter(n => n.tag === 'a').map(n => n.href), ['https://example.com/result']);
   assert.equal(taskPage().includes('innerHTML'), false);
-  assert.equal(f.calls[0].credentials, 'same-origin');
+  assert.equal(f.calls[0].credentials, 'omit');
+  assert.equal(f.calls[0].mode, 'same-origin');
+  assert.equal(f.calls[0].headers.Authorization, 'Bearer fixture-session');
 });
 
 test('only supplied pending interaction appears in review and sends the exact native decision', async () => {
@@ -174,4 +187,87 @@ test('refresh preserves pending native answer drafts and deliberately collapsed 
   assert.equal(controls()[0].checked, true);
   assert.equal(controls()[1].value, 'Unsent custom answer');
   assert.equal(f.flatten().some(n => n.textContent === 'Allow once'), false);
+});
+
+test('Add, comment and Save preserve edits made while the write is pending and Save patches only dirty fields', async () => {
+  const tasks = [task(1, 'Inbox', 'Original')];
+  let receipt;
+  const f = fixture(tasks, [], () => (receipt = Promise.withResolvers()).promise);
+  await f.settle();
+  const form = title => f.flatten().find(n => n.tag === 'form' && n.children.some(c => c.textContent === title));
+  const submit = node => node.onsubmit({ preventDefault() {} });
+  const title = () => form('Save changes').querySelectorAll('input')[0];
+  const comment = () => form('Post comment').querySelectorAll('textarea')[0];
+  const addTitle = f.add.elements.title;
+  addTitle.value = 'First';
+  submit(f.add);
+  await f.settle();
+  addTitle.value = 'Second';
+  receipt.resolve({ ok: true });
+  await f.settle();
+  assert.equal(addTitle.value, 'Second');
+  comment().value = 'First comment';
+  submit(form('Post comment'));
+  await f.settle();
+  comment().value = 'Second comment';
+  tasks[0].comments.push({ text: 'First comment' });
+  receipt.resolve({ ok: true });
+  await f.settle();
+  assert.equal(comment().value, 'Second comment');
+  title().value = 'First edit';
+  tasks[0].description = 'CLI changed this';
+  submit(form('Save changes'));
+  await f.settle();
+  assert.deepEqual(JSON.parse(f.calls.find(c => c.method === 'PATCH').body), { title: 'First edit' });
+  title().value = 'Second edit';
+  tasks[0].title = 'First edit';
+  receipt.resolve({ ok: true });
+  await f.settle();
+  assert.equal(title().value, 'Second edit');
+  assert.equal(form('Save changes').querySelectorAll('textarea')[0].value, 'CLI changed this');
+});
+
+test('busy native requests keep multiline answer drafts until settlement', async () => {
+  const tasks = [task(1, 'Running', 'Form task')];
+  const interactions = [{ taskId: 1, type: 'form', sessionId: 'session', request: { id: 'form', fields: [{ key: 'text', type: 'string' }] } }];
+  const f = fixture(tasks, interactions);
+  await f.settle();
+  const box = () => f.flatten().find(n => n.className === 'request');
+  const input = () => box().querySelectorAll('textarea')[0];
+  assert.ok(input(), 'unrestricted string supports multiline answers');
+  input().value = 'First line\nSecond line';
+  interactions[0].busy = true;
+  await f.tick();
+  assert.equal(box().disabled, true);
+  assert.equal(input().value, 'First line\nSecond line');
+  delete interactions[0].busy;
+  await f.tick();
+  assert.equal(box().disabled, false);
+  assert.equal(input().value, 'First line\nSecond line');
+  box().querySelectorAll('form')[0].onsubmit({ preventDefault() {} });
+  await f.settle();
+  assert.deepEqual(JSON.parse(f.calls.find(c => c.method === 'POST').body).decision, { type: 'answer', answer: { text: 'First line\nSecond line' } });
+});
+
+test('Save captures values before a pending poll can replace the form', async () => {
+  const tasks = [task(1, 'Inbox', 'Original')];
+  const f = fixture(tasks, [], (_path, options) => {
+    Object.assign(tasks[0], JSON.parse(options.body));
+    return { ok: true };
+  });
+  await f.settle();
+  const form = () => f.flatten().find(n => n.tag === 'form' && n.children.some(c => c.textContent === 'Save changes'));
+  const title = () => form().querySelectorAll('input')[0];
+  const poll = f.holdRead();
+  const polling = f.tick();
+  tasks[0].description = 'CLI edit';
+  title().value = 'Submitted title';
+  form().onsubmit({ preventDefault() {} });
+  title().value = 'Original';
+  poll.resolve();
+  await polling;
+  await f.settle();
+  assert.equal(tasks[0].title, 'Submitted title');
+  assert.equal(title().value, 'Original');
+  assert.equal(form().querySelectorAll('textarea')[0].value, 'CLI edit');
 });

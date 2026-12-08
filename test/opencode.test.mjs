@@ -1288,6 +1288,43 @@ test("settles matching-session permission with exact reply payload", async () =>
   assert.deepEqual(settledBody, { reply: "always" });
 });
 
+test("v1 native question submission honors the responder eligibility callback", async () => {
+  let finished = false;
+  let replies = 0;
+  let checks = 0;
+  const outcome = Promise.withResolvers();
+  void outcome.promise.catch(() => undefined);
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url);
+    if (pathname === "/event") return sseResponse("question.asked", { sessionID: "ses_1", id: "req_1" });
+    if (pathname === "/permission") return jsonResponse([]);
+    if (pathname === "/question") return jsonResponse([{ sessionID: "ses_1", id: "req_1" }]);
+    if (pathname === "/session/status") return jsonResponse({ ses_1: { type: "idle" } });
+    if (pathname === "/session/ses_1/message") return jsonResponse(finished ? [{ info: { id: "new", role: "assistant", time: { completed: 1 } }, parts: [{ type: "text", text: "done" }] }] : []);
+    if (pathname.endsWith("/prompt_async")) return new Response(null, { status: 204 });
+    if (pathname === "/question/req_1/reply") { replies++; return jsonResponse({}); }
+    throw new Error(`Unexpected request: ${init.method ?? "GET"} ${url}`);
+  };
+  const executor = createOpenCodeExecutor({ baseUrl: "http://localhost:5555", fetch, pollIntervalMs: 1 });
+  await executor.runTurn({
+    prompt: "go", sessionId: "ses_1", workingDirectory: "/work",
+    onInteraction: async ({ submit }) => {
+      try {
+        const answer = { type: "answer", answers: [["Blue"]] };
+        assert.equal(await submit(answer, async () => { checks++; return false; }), false);
+        assert.equal(replies, 0);
+        await submit(answer, async () => { checks++; return true; });
+        outcome.resolve();
+      } catch (error) { outcome.reject(error); }
+      finally { finished = true; }
+      return { type: "cancelled" };
+    },
+  });
+  await outcome.promise;
+  assert.equal(checks, 2);
+  assert.equal(replies, 1);
+});
+
 test("reports a rejected permission when OpenCode completes without text", async () => {
   let prompted = false;
   let rejected = false;

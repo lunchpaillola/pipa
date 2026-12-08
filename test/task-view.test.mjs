@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
-import { get } from 'node:http';
+import { constants } from 'node:buffer';
+import { get, request } from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { startDispatchEndpoint, requestTaskView } from '../src/dispatch.mjs';
@@ -35,19 +39,28 @@ test('task view is lazy, restricted to authenticated local browser operations an
   assert.equal(new URL(url).hostname, '127.0.0.1');
   assert.ok(!url.includes(endpoint.token));
   const entry = await fetch(url, { redirect: 'manual' });
-  assert.equal(entry.status, 303);
-  const cookie = entry.headers.get('set-cookie').split(';')[0];
-  assert.match(entry.headers.get('set-cookie'), /HttpOnly/i);
-  assert.match(entry.headers.get('set-cookie'), /SameSite=Strict/i);
+  assert.equal(entry.status, 200);
+  assert.equal(entry.headers.get('set-cookie'), null);
+  assert.equal(entry.headers.get('cache-control'), 'no-store');
+  assert.equal(entry.headers.get('referrer-policy'), 'no-referrer');
+  const credential = (await entry.text()).match(/\}\)\("([0-9a-f]{64})"\);<\/script>/)[1];
+  const authorization = `Bearer ${credential}`;
   const send = (route, method = 'GET', body, headers = {}) => fetch(origin + route, {
-    method, headers: { cookie, ...(body === undefined ? {} : { origin, 'content-type': 'application/json' }), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    method, headers: { authorization, ...(body === undefined ? {} : { origin, 'content-type': 'application/json' }), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   assert.equal((await fetch(origin + '/api/tasks')).status, 404);
   assert.equal((await fetch(origin + '/api/tasks', { headers: { authorization: `Bearer ${endpoint.token}` } })).status, 404);
-  const wrongHost = await new Promise((resolve, reject) => get(origin + '/api/tasks', { headers: { host: 'example.invalid', cookie } }, res => { res.resume(); resolve(res.statusCode); }).on('error', reject));
+  const wrongHost = await new Promise((resolve, reject) => get(origin + '/api/tasks', { headers: { host: 'example.invalid', authorization } }, res => { res.resume(); resolve(res.statusCode); }).on('error', reject));
   assert.equal(wrongHost, 404);
   assert.equal((await send('/api/tasks', 'GET', undefined, { origin: 'https://elsewhere.invalid' })).status, 403);
-  assert.match(await (await send('/')).text(), /Pipa tasks/);
+  const cleanPage = await (await fetch(origin + '/')).text();
+  assert.match(cleanPage, /Pipa tasks/);
+  assert.ok(!cleanPage.includes(credential));
+  assert.equal((await send('/api/tasks', 'GET', undefined, { 'sec-fetch-site': 'cross-site' })).status, 403);
+  const oversized = await new Promise((resolve, reject) => {
+    request(origin + '/api/tasks', { method: 'POST', headers: { authorization, origin, 'content-type': 'application/json', 'content-length': constants.MAX_STRING_LENGTH + 1 } }, res => { res.resume(); resolve(res.statusCode); }).on('error', reject).end();
+  });
+  assert.equal(oversized, 413);
   assert.equal((await send('/api/tasks', 'POST', { title: 'A' }, { origin: 'https://elsewhere.invalid' })).status, 403);
   assert.equal((await send('/api/tasks', 'POST', { title: 'A' }, { origin: 'null' })).status, 403);
   assert.equal((await send('/api/tasks', 'POST', { title: 'A', status: 'Ready' })).status, 400);
@@ -78,6 +91,23 @@ test('task view is lazy, restricted to authenticated local browser operations an
   await assert.rejects(taskCli(['open', '--run-ref', 'ignored'], io, () => assert.fail('must not open')), /Usage/);
   await taskCli(['open'], io, async () => { throw new Error('no browser'); });
   assert.ok(output.includes(opened));
+  if (process.platform !== 'win32') {
+    const run = promisify(execFile);
+    const cli = fileURLToPath(new URL('../bin/pipa.mjs', import.meta.url));
+    const launcher = path.join(home, process.platform === "darwin" ? "open" : "xdg-open");
+    const invoke = () => run(process.execPath, [cli, "task", "open"], {
+      env: { ...process.env, PIPA_HOME: home, PATH: home },
+    });
+    await writeFile(launcher, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    assert.equal((await invoke()).stdout, "Opened the local task view.\n");
+    await writeFile(launcher, "#!/bin/sh\nexit 1\n");
+    const failed = await invoke();
+    assert.match(failed.stdout, /^Could not open the browser\. Open this private local link: http:\/\/127\.0\.0\.1:/u);
+    await writeFile(launcher, "#!/bin/sh\nkill -TERM $$\n");
+    assert.match((await invoke()).stdout, /^Could not open the browser\./u);
+    await rm(launcher);
+    assert.match((await invoke()).stdout, /^Could not open the browser\./u);
+  }
   await writeFile(path.join(paths.directory, 'dispatch.json'), JSON.stringify({ ...endpoint, generation: 'stale' }));
   await assert.rejects(taskCli(['open'], io, () => assert.fail('must not open')), /No active dispatch endpoint/);
   await stop();

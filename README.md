@@ -287,8 +287,9 @@ The view is served by the running profile on `127.0.0.1` and stops with it.
 If the browser cannot open automatically, the command prints a private local
 link; do not share it. The browser view fits phone-sized screens, but another
 phone or computer cannot reach your host's loopback address. Remote access,
-public tunnels and shared login are not provided. The link and browser access
-are valid only for the current running profile.
+public tunnels and shared login are not provided. Opening the private link
+clears it from the address bar. The tab keeps its access through reloads
+without a browser cookie. The link and access expire when the profile stops.
 
 ### Dispatch tasks in parallel
 

@@ -886,7 +886,7 @@ export function createPendingInteractions(allowedUserIds = [], listTasks = async
 
   // This projection is for the already authenticated local profile owner only.
   // Slack callbacks retain their separate Slack user and thread checks.
-  const isPending = entry => entry.native && entry.decision === undefined && !entry.busy && entry.requestId && entry.sessionId;
+  const isPending = entry => entry.native && entry.decision === undefined && entry.requestId && entry.sessionId;
   const attributedTask = (tasks, entry) => {
     const matches = tasks.filter(task => ["Running", "Review"].includes(task.status) && task.sessionId === entry.sessionId);
     return matches.length === 1 ? matches[0] : undefined;
@@ -896,7 +896,7 @@ export function createPendingInteractions(allowedUserIds = [], listTasks = async
       const tasks = await listTasks();
       return [...pending.values()].filter(isPending).flatMap(entry => {
         const task = attributedTask(tasks, entry);
-        return task ? [{ taskId: task.id, type: entry.type, sessionId: entry.sessionId, request: { ...entry.request, id: entry.requestId } }] : [];
+        return task ? [{ taskId: task.id, type: entry.type, sessionId: entry.sessionId, request: { ...entry.request, id: entry.requestId }, ...(entry.busy ? { busy: true } : {}) }] : [];
       });
     },
     async reply(taskId, { type, sessionId, requestId, decision }) {
@@ -910,7 +910,7 @@ export function createPendingInteractions(allowedUserIds = [], listTasks = async
           return attributedTask(await listTasks(), entry)?.id === taskId && entry.decision === undefined;
         } catch { return false; }
       };
-      if (!await eligible() || !isPending(entry)) throw stale();
+      if (entry.busy || !await eligible() || !isPending(entry) || entry.busy) throw stale();
       let value;
       if (decision?.type === "reject") value = { type: type === "permission" ? "reject" : "stop" };
       else if (type === "permission" && decision?.type === "reply" && ["once", "always"].includes(decision.reply)) value = { type: "reply", reply: decision.reply };

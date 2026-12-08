@@ -1,5 +1,5 @@
 // Same-origin JSON contract (all writes return 2xx on success, otherwise { error }).
-// GET /api/tasks -> { tasks: Task[], interactions: { taskId, type, sessionId, request }[] }
+// GET /api/tasks -> { tasks: Task[], interactions: { taskId, type, sessionId, request, busy? }[] }
 // Task is the task-store record (optional sessionUrl is a verified HTTP(S) link).
 // Interactions are live native metadata only: type permission/question/form, request.id
 // and native request shape. Server must omit settled/unverified interactions.
@@ -10,7 +10,7 @@
 // decision is the native callback shape: {type:'reply',reply:'once'|'always'},
 // {type:'reject'}, {type:'answer',answers:string[][]} (question), or
 // {type:'answer',answer:object} (form). Server revalidates live request and authorization.
-export function taskPage() {
+export function taskPage(session) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Pipa tasks</title>
 <style>
@@ -20,10 +20,15 @@ export function taskPage() {
 </style></head><body><main><header><h1>Tasks</h1><button id="refresh" type="button">Refresh</button></header>
 <form id="add" class="add"><input name="title" aria-label="New task title" placeholder="Add a task…" required><button>Add</button></form>
 <p id="notice" role="status" aria-live="polite"></p><div id="list" aria-busy="true"><p class="muted">Loading tasks…</p></div><noscript>Enable JavaScript to view your tasks.</noscript></main>
-<script>(${taskClient.toString()})();</script></body></html>`;
+<script>(${taskClient.toString()})(${session ? JSON.stringify(session) : ''});</script></body></html>`;
 }
 
-function taskClient() {
+function taskClient(session) {
+  if (session) {
+    history.replaceState(null, '', '/');
+    sessionStorage.setItem('pipa-task-session', session);
+  }
+  const credential = globalThis.sessionStorage?.getItem('pipa-task-session');
   const list = document.getElementById('list');
   const notice = document.getElementById('notice');
   const sections = [['Review', 'Review / needs you'], ['Running', 'Running'], ['Ready', 'Ready'], ['Inbox', 'Inbox'], ['Done', 'Done']];
@@ -50,7 +55,7 @@ function taskClient() {
     } catch { /* Invalid links are not navigable. */ }
   }
   async function request(path, method = 'GET', data) {
-    const response = await fetch(path, { method, credentials: 'same-origin', redirect: 'error', cache: 'no-store', ...(data === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }) });
+    const response = await fetch(path, { method, mode: 'same-origin', credentials: 'omit', redirect: 'error', cache: 'no-store', headers: { Authorization: `Bearer ${credential ?? ''}`, ...(data === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Request failed. Refresh and try again.');
     return method === 'GET' ? response.json() : undefined;
   }
@@ -89,10 +94,8 @@ function taskClient() {
     const control = el('button', title, form);
     form.onsubmit = event => {
       event.preventDefault();
-      run(async () => {
-        await action();
-        for (const entry of draftFields.values()) if (entry.form === form) entry.initial = fieldValue(entry.node);
-      }, control);
+      const submitted = new Map([...draftFields.values()].filter(entry => entry.form === form).map(entry => [entry.node, { entry, value: fieldValue(entry.node) }]));
+      run(() => action(submitted), control);
     };
   }
   function fieldValue(node) { return ['checkbox', 'radio'].includes(node.type) ? !!node.checked : node.value; }
@@ -140,7 +143,10 @@ function taskClient() {
   function nativeInteraction(parent, task, interaction) {
     const { type, sessionId, request: native } = interaction;
     const send = decision => request('/api/tasks/' + task.id + '/interactions', 'POST', { type, sessionId, requestId: native.id, decision });
-    const box = el('div', undefined, parent); box.className = 'request';
+    const box = el('fieldset', undefined, parent); box.className = 'request';
+    box.style.borderWidth = '1px 0 0';
+    box.disabled = !!interaction.busy;
+    if (box.disabled) el('p', 'Response in progress…', box);
     try {
       if (!native || typeof native.id !== 'string' || !native.id) throw new Error('Invalid request.');
       if (type === 'permission') {
@@ -200,6 +206,9 @@ function taskClient() {
           } else if (['number', 'integer'].includes(spec.type)) {
             const input = field(group, 'Answer'); input.type = 'number'; input.step = spec.type === 'integer' ? '1' : 'any';
             read = () => input.value === '' ? undefined : input.valueAsNumber;
+          } else if (spec.type === 'string' && !spec.options?.length) {
+            const input = field(group, 'Answer', 'textarea');
+            read = () => input.value.trim() ? input.value : undefined;
           } else if (['string', 'boolean', 'multiselect'].includes(spec.type)) {
             const multiple = spec.type === 'multiselect';
             const options = spec.type === 'boolean' ? [{ label: 'Yes', value: true }, { label: 'No', value: false }] : spec.options ?? [];
@@ -264,7 +273,16 @@ function taskClient() {
     const status = field(form, 'Status', 'select');
     for (const [name] of sections) if (name !== 'Running' || task.status === 'Running') { const option = el('option', name, status); option.value = name; }
     status.value = task.status;
-    submit(form, 'Save changes', () => edit({ title: title.value.trim(), description: description.value, category: category.value.trim() || null, ...(status.value !== task.status ? { status: status.value } : {}) }));
+    submit(form, 'Save changes', async submitted => {
+      const data = {};
+      for (const [name, node] of Object.entries({ title, description, category, status })) {
+        const { entry, value } = submitted.get(node);
+        if (value !== entry.initial) data[name] = name === 'title' ? value.trim() : name === 'category' ? value.trim() || null : value;
+      }
+      if (!Object.keys(data).length) return;
+      await edit(data);
+      for (const { entry, value } of submitted.values()) entry.initial = value;
+    });
     registerDraft(form, [task.id, 'edit']);
     el('h3', 'Comments', body);
     for (const comment of task.comments ?? []) {
@@ -274,14 +292,20 @@ function taskClient() {
     }
     const commentForm = el('form', undefined, body);
     const comment = field(commentForm, 'Add a comment', 'textarea'); comment.required = true;
-    submit(commentForm, 'Post comment', async () => { await request(path + '/comments', 'POST', { text: comment.value.trim() }); comment.value = ''; });
+    submit(commentForm, 'Post comment', async submitted => {
+      const { value } = submitted.get(comment);
+      await request(path + '/comments', 'POST', { text: value.trim() });
+      if (comment.value === value) comment.value = '';
+    });
     registerDraft(commentForm, [task.id, 'comment']);
     rows.set(task.id, { row, editBox, pending: interactions.length > 0 });
   }
-  async function refresh() {
+  async function refresh(poll = false) {
     list.setAttribute('aria-busy', 'true');
     try {
       const { tasks, interactions = [] } = await request('/api/tasks');
+      // A write may have captured fields from the current DOM while this poll was in flight.
+      if (poll && busy) return;
       const nextSnapshot = JSON.stringify([tasks, interactions]);
       if (nextSnapshot === snapshot) return;
       const previousRows = rows;
@@ -330,13 +354,20 @@ function taskClient() {
     } finally { list.setAttribute('aria-busy', 'false'); }
   }
   const add = document.getElementById('add');
-  add.onsubmit = event => { event.preventDefault(); run(async () => { await request('/api/tasks', 'POST', { title: add.elements.title.value.trim() }); add.reset(); }, add.querySelector('button')); };
+  add.onsubmit = event => {
+    event.preventDefault();
+    const value = add.elements.title.value;
+    run(async () => {
+      await request('/api/tasks', 'POST', { title: value.trim() });
+      if (add.elements.title.value === value) add.reset();
+    }, add.querySelector('button'));
+  };
   const refreshButton = document.getElementById('refresh');
   refreshButton.onclick = () => run(async () => {}, refreshButton);
   refreshButton.click();
   setInterval(() => {
     if (busy || polling) return;
-    polling = refresh().then(() => {
+    polling = refresh(true).then(() => {
       if (pollFailed && !busy) { notice.className = ''; notice.textContent = 'Up to date.'; }
       pollFailed = false;
     }).catch(error => {

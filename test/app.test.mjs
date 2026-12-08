@@ -4199,12 +4199,14 @@ test("local task review shares native form and permission settlement with Slack"
   let task = { id: "task-1", status: "Running", sessionId: "ses_task" };
   const controls = createPendingInteractions(["U1"], async () => [task]);
   let permitted = true, rejectNative = true;
+  const nativeReceipt = Promise.withResolvers();
+  const nativeEntered = Promise.withResolvers();
   const context = { thread, authorize: async () => { if (!permitted) throw new Error("revoked"); } };
   const decisions = [];
   const request = { id: "frm_task", sessionID: "ses_task", title: "Setup", fields: [{ key: "count", type: "integer", required: true }] };
   const signal = AbortSignal.timeout(5000);
   const form = controls.onInteraction(context, { type: "form", sessionId: "ses_task", request, signal,
-    submit: async (value, authorize) => { assert.equal(await authorize(), true); if (rejectNative) throw new Error("native rejection"); decisions.push(value); } });
+    submit: async (value, authorize) => { assert.equal(await authorize(), true); if (rejectNative) { nativeEntered.resolve(); await nativeReceipt.promise; throw new Error("native rejection"); } decisions.push(value); } });
   await waitFor(() => posted.length === 1);
   assert.deepEqual(await controls.taskReview.list(), [{ taskId: task.id, type: "form", sessionId: task.sessionId, request }]);
   const payload = { type: "form", sessionId: task.sessionId, requestId: request.id, decision: { type: "answer", answer: { count: 3 } } };
@@ -4216,7 +4218,12 @@ test("local task review shares native form and permission settlement with Slack"
   permitted = false;
   await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
   permitted = true;
-  await assert.rejects(controls.taskReview.reply(task.id, payload), /rejected/u);
+  const rejected = assert.rejects(controls.taskReview.reply(task.id, payload), /rejected/u);
+  await nativeEntered.promise;
+  assert.deepEqual(await controls.taskReview.list(), [{ taskId: task.id, type: "form", sessionId: task.sessionId, request, busy: true }]);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  nativeReceipt.resolve();
+  await rejected;
   assert.equal((await controls.taskReview.list()).length, 1);
   rejectNative = false;
   await controls.taskReview.reply(task.id, payload);
