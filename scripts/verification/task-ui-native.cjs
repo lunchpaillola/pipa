@@ -19,6 +19,8 @@ test(
       description: "Native request regression",
       history: [],
       comments: [],
+      slackThreadUrl: "https://example.com/slack-thread",
+      resultLinks: ["https://example.com/recorded-deliverable"],
     };
     const options = [
       { label: "A", value: "a" },
@@ -133,6 +135,75 @@ test(
         });
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
+        const capture = async (name) => {
+          if (!process.env.TASK_UI_SCREENSHOTS || width === 320) return;
+          const directory = process.env.TASK_UI_SCREENSHOTS;
+          fs.mkdirSync(directory, { recursive: true });
+          await page.evaluate(() => document.fonts.ready);
+          await page.screenshot({
+            path: path.join(directory, `${width}-${name}.png`),
+            fullPage: true,
+          });
+        };
+        const checkActions = async () => {
+          const actions = page.locator('main [data-slot="button"]:visible');
+          assert.ok(await actions.count());
+          for (const action of await actions.all()) {
+            assert.notEqual(await action.getAttribute("data-variant"), "link");
+            assert.ok((await action.boundingBox()).height >= 44);
+            assert.equal(
+              await action.evaluate(
+                (e) => getComputedStyle(e).textDecorationLine,
+              ),
+              "none",
+            );
+            await action.hover();
+            assert.equal(
+              await action.evaluate(
+                (e) => getComputedStyle(e).textDecorationLine,
+              ),
+              "none",
+            );
+            if (await action.isEnabled()) {
+              await page.keyboard.press("Tab");
+              await action.focus();
+              assert.ok(
+                await action.evaluate(
+                  (e) =>
+                    e.matches(":focus-visible") &&
+                    getComputedStyle(e).outlineStyle === "solid",
+                ),
+              );
+              assert.equal(
+                await action.evaluate(
+                  (e) => getComputedStyle(e).textDecorationLine,
+                ),
+                "none",
+              );
+            }
+          }
+          const anchors = page.locator(
+            "main a:not(.task-row):not(.comment-link):visible",
+          );
+          for (const anchor of await anchors.all()) {
+            assert.equal(await anchor.getAttribute("data-slot"), "button");
+            assert.equal(await anchor.getAttribute("data-variant"), "outline");
+            assert.equal(await anchor.getAttribute("role"), "link");
+          }
+          assert.equal(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth > innerWidth,
+            ),
+            false,
+          );
+          assert.equal(
+            await page
+              .locator("main")
+              .getByText(/read[- ]only/i)
+              .count(),
+            0,
+          );
+        };
         await page.addInitScript(
           (token) => sessionStorage.setItem("pipa-task-session", token),
           credential,
@@ -173,6 +244,19 @@ test(
             permission: "Inspect files",
             patterns: ["example"],
           });
+          if (label === "Allow once") {
+            await checkActions();
+            const slack = page.getByRole("link", { name: "Open Slack thread" });
+            assert.equal(await slack.getAttribute("href"), task.slackThreadUrl);
+            assert.equal(await slack.getAttribute("target"), "_blank");
+            assert.equal(
+              await slack.getAttribute("rel"),
+              "noopener noreferrer",
+            );
+            await page.locator("h1").focus();
+            await page.mouse.move(0, 0);
+            await capture("permission");
+          }
           const button = page.getByRole("button", { name: label, exact: true });
           assert.equal(await button.getAttribute("data-slot"), "button");
           assert.ok((await button.boundingBox()).height >= 44);
@@ -278,6 +362,22 @@ test(
           },
         ]);
         await open("form", form);
+        await checkActions();
+        assert.equal(
+          await page
+            .getByRole("link", { name: "Open link" })
+            .getAttribute("href"),
+          "https://example.com",
+        );
+        assert.equal(
+          await page
+            .getByRole("link", { name: "Open link" })
+            .getAttribute("target"),
+          "_blank",
+        );
+        await page.locator("h1").focus();
+        await page.mouse.move(0, 0);
+        await capture("form");
         const groups = page.locator(".request form fieldset");
         const number = groups.nth(1).locator("input");
         assert.equal(await number.isDisabled(), true);
@@ -368,6 +468,19 @@ test(
             "https://example.com/end",
           ],
         );
+        assert.ok(
+          await links.evaluateAll((nodes) =>
+            nodes.every(
+              (node) =>
+                !node.hasAttribute("data-slot") &&
+                getComputedStyle(node).textDecorationLine.includes("underline"),
+            ),
+          ),
+        );
+        await checkActions();
+        await page.locator("h1").focus();
+        await page.mouse.move(0, 0);
+        await capture("detail");
         assert.equal(
           await page
             .locator(".comment-row [data-slot=item-description]")
@@ -396,6 +509,39 @@ test(
         // Both explicit back links and browser Back restore the row, including history page two.
         await page.getByRole("link", { name: "Back to tasks" }).click();
         await page.locator("#row-1:focus").waitFor();
+        await checkActions();
+        for (const row of await page.locator("a.task-row").all()) {
+          assert.equal(await row.getAttribute("data-slot"), "item");
+          assert.ok(
+            await row.evaluate((e) => !!e.closest('[data-slot="item-group"]')),
+          );
+          await row.hover();
+          assert.ok(
+            await row.evaluate((e) =>
+              [
+                e,
+                ...e.querySelectorAll(
+                  '[data-slot="item-title"],[data-slot="item-description"]',
+                ),
+              ].every(
+                (node) => getComputedStyle(node).textDecorationLine === "none",
+              ),
+            ),
+          );
+        }
+        await page.locator("#row-1").focus();
+        assert.ok(
+          await page
+            .locator("#row-1")
+            .evaluate(
+              (e) =>
+                e.matches(":focus-visible") &&
+                getComputedStyle(e).outlineStyle === "solid",
+            ),
+        );
+        await page.locator("h1").focus();
+        await page.mouse.move(0, 0);
+        await capture("list");
         await page.locator("#row-1").click();
         await page
           .getByRole("heading", { name: task.title, exact: true })
@@ -403,8 +549,13 @@ test(
         await page.goBack();
         await page.locator("#row-1:focus").waitFor();
         await page.getByRole("link", { name: "See all done" }).click();
+        await checkActions();
         await page.getByRole("link", { name: "Next" }).click();
         await page.getByText("Page 2 of 2").waitFor();
+        await checkActions();
+        await page.locator("h1").focus();
+        await page.mouse.move(0, 0);
+        await capture("history");
         await page.locator("#row-2").click();
         await page
           .getByRole("heading", { name: "Completed fixture 2", exact: true })

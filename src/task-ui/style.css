@@ -1,5 +1,6 @@
 @import "tailwindcss" source(none);
 @source './main.tsx';
+@source './action-link.tsx';
 @source './native-request.tsx';
 @source './components';
 @import "shadcn/tailwind.css";
@@ -189,8 +190,6 @@ h1:focus {
 .needs .task-row:focus-visible {
   outline-color: var(--attention);
 }
-.plain-link,
-.thread-link,
 .comment-link {
   display: inline-flex;
   align-items: center;
@@ -198,11 +197,6 @@ h1:focus {
   min-width: 44px;
   text-decoration: underline;
   text-underline-offset: 3px;
-}
-.plain-link {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--foreground);
 }
 .back {
   margin-bottom: 14px;
@@ -242,17 +236,14 @@ h1:focus {
   font-size: 18px;
   line-height: 1.35;
 }
-.thread-link,
 .comment-link {
   color: var(--primary);
   font-weight: 550;
   overflow-wrap: anywhere;
 }
-.detail > .thread-link {
+.detail > .thread-action {
   margin: 0 0 8px;
-  font-size: 15px;
 }
-.thread-link:hover,
 .comment-link:hover {
   color: var(--foreground);
 }
@@ -315,7 +306,7 @@ h1:focus {
 .comment-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 0 16px;
+  gap: 8px 16px;
 }
 .comment-link {
   font-size: 14px;
@@ -430,13 +421,6 @@ fieldset {
 .request textarea:focus-visible {
   box-shadow: 0 0 0 2px var(--primary);
 }
-.request a {
-  color: var(--primary);
-  text-decoration: underline;
-  display: inline-flex;
-  min-height: 44px;
-  align-items: center;
-}
 .request .actions {
   display: flex;
   flex-wrap: wrap;
@@ -444,7 +428,7 @@ fieldset {
   gap: 8px;
   margin-top: 12px;
 }
-.request [data-slot="button"] {
+main [data-slot="button"] {
   min-height: 44px;
   min-width: 44px;
   height: auto;
@@ -454,28 +438,33 @@ fieldset {
   color: var(--primary-foreground);
   border-radius: 6px;
   font-weight: 600;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+.request [data-slot="button"] {
   margin-top: 8px;
 }
-.request [data-slot="button"]:hover {
+main [data-slot="button"]:hover {
   background: var(--attention-bg);
 }
-.request [data-slot="button"][data-variant="outline"] {
+main [data-slot="button"][data-variant="outline"] {
   background: transparent;
   color: var(--primary);
   border-color: var(--input);
 }
-.request [data-slot="button"][data-variant="outline"]:hover {
+main [data-slot="button"][data-variant="outline"]:hover {
   background: var(--background);
 }
-.request [data-slot="button"]:disabled {
+main [data-slot="button"]:disabled {
   opacity: 0.65;
 }
-.request [data-slot="button"]:focus-visible {
+main [data-slot="button"]:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 3px;
 }
 /* Focus indicators must be immediate, not interpolated through low-contrast colors. */
-.request [data-slot="button"],
+main [data-slot="button"],
 .request [data-slot="textarea"] {
   transition-property: background-color, color !important;
 }

@@ -7,6 +7,7 @@ import {
   ItemTitle,
   ItemDescription,
 } from "./components/ui/item";
+import { ActionLink } from "./action-link";
 import { NativeRequest } from "./native-request";
 import "./fonts.css";
 import "./style.css";
@@ -184,7 +185,14 @@ function Comments({ task }: { task: Task }) {
           <h3>Recorded task links</h3>
           <div className="comment-links">
             {task.resultLinks.filter(safeUrl).map((link, i) => (
-              <External key={i} value={link} />
+              <ActionLink
+                key={i}
+                href={safeUrl(link)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {link}
+              </ActionLink>
             ))}
           </div>
         </div>
@@ -319,12 +327,12 @@ function App() {
   if (task)
     return (
       <main className="detail">
-        <a
-          className="plain-link back"
+        <ActionLink
+          className="back"
           href={match![2] ? `#history-${match![2]}` : "#"}
         >
           ← {match![2] ? "Back to completed tasks" : "Back to tasks"}
-        </a>
+        </ActionLink>
         <h1 ref={heading} tabIndex={-1}>
           {task.title}
         </h1>
@@ -332,14 +340,14 @@ function App() {
           Pipa #{task.id} · {task.status}
         </p>
         {safeUrl(task.slackThreadUrl) && (
-          <a
-            className="thread-link"
+          <ActionLink
+            className="thread-action"
             href={safeUrl(task.slackThreadUrl)}
             target="_blank"
             rel="noopener noreferrer"
           >
             Open Slack thread
-          </a>
+          </ActionLink>
         )}
         {status}
         {pending(task.id).map((i) => (
@@ -361,9 +369,9 @@ function App() {
   if (history)
     return (
       <main>
-        <a className="plain-link back" href="#">
+        <ActionLink className="back" href="#">
           ← Back to tasks
-        </a>
+        </ActionLink>
         <h1 ref={heading} tabIndex={-1}>
           Completed tasks
         </h1>
@@ -375,17 +383,13 @@ function App() {
         </ItemGroup>
         <nav className="pagination" aria-label="History pages">
           {page > 1 && (
-            <a className="plain-link" href={`#history-${page - 1}`}>
-              Previous
-            </a>
+            <ActionLink href={`#history-${page - 1}`}>Previous</ActionLink>
           )}
           <span>
             Page {page} of {pageCount}
           </span>
           {page < pageCount && (
-            <a className="plain-link" href={`#history-${page + 1}`}>
-              Next
-            </a>
+            <ActionLink href={`#history-${page + 1}`}>Next</ActionLink>
           )}
         </nav>
       </main>
@@ -413,9 +417,7 @@ function App() {
         "Recently done",
         done.filter((t) => !needs.includes(t)).slice(0, 3),
       )}
-      <a className="plain-link" href="#history-1">
-        See all done
-      </a>
+      <ActionLink href="#history-1">See all done</ActionLink>
     </main>
   );
 }

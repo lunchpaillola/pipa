@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { Button } from "./components/ui/button";
+import { ActionLink } from "./action-link";
 import {
   Field,
   FieldSet,
@@ -378,13 +379,13 @@ export function NativeRequest({
                       )}
                       {hiddenBySpec(s) ? null : s.type === "external" ? (
                         <>
-                          <a
+                          <ActionLink
                             href={s.url}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
                             Open link
-                          </a>
+                          </ActionLink>
                           <FieldLabel className="choice">
                             <input
                               type="checkbox"
