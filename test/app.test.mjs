@@ -4329,3 +4329,155 @@ test("task review omits ambiguous claims and settles queued and in-flight Slack 
   assert.deepEqual(await slackOnly, permission.decision);
   assert.deepEqual(decisions, [form.decision, permission.decision, permission.decision]);
 });
+
+test("owner task view projects concrete authorized mappings and signed authors without rewriting task records", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-task-links-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", workingDirectory: home, allowedSlackChannelIds: ["C1"] };
+  const mappings = new Map([["slack:C1:123.456", "ses_agent"], ["slack:C1:", "ses_unmapped"]]);
+  const { taskSigningKey, createTaskService } = await import("../src/task-service.mjs");
+  const keyFile = path.join(paths.directory, "task-key.json");
+  const app = await startPipa({ paths, config, loadCurrentConfig: async () => config,
+    chat: { onNewMention() {}, onSubscribedMessage() {}, async initialize() {}, async shutdown() {}, thread: id => slackInteractionThread({ id }) },
+    executor: { stopAll() {} }, checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [...mappings.keys()], get: id => mappings.get(id), set: async (id, value) => mappings.set(id, value) },
+  });
+  t.after(async () => { await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const { reference } = createTaskService({}, await taskSigningKey(keyFile));
+  const owner = { actor: "owner" };
+  const agent = { ...owner, runRef: reference("ses_agent") };
+  await app.task({ action: "add", input: { title: "Mapped", status: "Ready" } }, owner);
+  await app.task({ action: "claim", id: 1 }, agent);
+  await app.task({ action: "comment", id: 1, input: { text: "See https://example.com/a and https://example.com/b" } }, agent);
+  await app.task({ action: "comment", id: 1, input: { text: "Owner" } }, owner);
+  await app.task({ action: "edit", id: 1, input: { status: "Done" } }, agent);
+  await app.task({ action: "add", input: { title: "Unmapped", status: "Ready", source: "https://example.slack.com/archives/C1/p123456", resultLinks: ["https://example.com/legacy"] } }, owner);
+  await app.task({ action: "claim", id: 2 }, { ...owner, runRef: reference("ses_unmapped") });
+  await app.task({ action: "edit", id: 2, input: { status: "Done" } }, owner);
+  const raw = await app.task({ action: "show", id: 1 }, owner);
+  const [view, unmapped] = await app.listTaskView();
+  assert.equal(unmapped.slackThreadUrl, undefined);
+  assert.deepEqual(unmapped.comments, []);
+  assert.deepEqual(unmapped.resultLinks, ["https://example.com/legacy"]);
+  assert.equal(view.slackThreadUrl, "https://example.slack.com/archives/C1/p123456");
+  assert.deepEqual(view.comments, [{ ...raw.comments[0], displayAuthor: "Pipa" }, raw.comments[1]]);
+  assert.equal(raw.slackThreadKey, undefined);
+  mappings.set("slack:C1:999.0", "ses_agent");
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, undefined);
+  mappings.delete("slack:C1:999.0");
+  config.allowedSlackChannelIds = ["C2"];
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, undefined);
+  config.allowedSlackChannelIds = [];
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, view.slackThreadUrl);
+  assert.deepEqual(await app.task({ action: "show", id: 1 }, owner), raw);
+});
+
+for (const threadTs of [null, "9.0"]) test(`routine task thread receipt remains truthful before and after settlement (${threadTs ? "thread" : "channel"})`, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-task-routine-link-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home, allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] };
+  const routine = normalizeRoutine({ id: "scheduled", prompt: "work", schedule: { type: "once", at: "2026-08-29T13:00:00Z" }, timezone: "UTC", destination: { channelId: "C1", threadTs } }, "2026-08-29T12:00:00Z");
+  await writePrivateJson(paths.config, config);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const cards = [], updated = [];
+  const mappings = new Map(threadTs ? [[`slack:C1:${threadTs}`, "ses_previous"]] : []);
+  const thread = slackInteractionThread({ id: `slack:C1:${threadTs ?? ""}`, posted: cards, updated });
+  thread.post = async () => ({ id: "2.0" });
+  const started = Promise.withResolvers(), result = Promise.withResolvers();
+  let execute;
+  const app = await startPipa({ paths, config, routinesEnabled: true,
+    createRoutineScheduler(options) { execute = options.execute; return { start() {}, stop() {}, async drain() {} }; },
+    chat: { onNewMention() {}, onSubscribedMessage() {}, thread: id => id === thread.id ? thread : slackInteractionThread({ id }), async initialize() {}, async shutdown() {} },
+    checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [...mappings.keys()], get: id => mappings.get(id), set: async (id, value) => mappings.set(id, value) },
+    executor: { stopAll() {}, async runTurn(input) { await input.onSession("ses_routine"); started.resolve(input); return result.promise; } },
+  });
+  t.after(async () => { result.resolve({ sessionId: "ses_routine", text: "done" }); await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const { taskSigningKey, createTaskService } = await import("../src/task-service.mjs");
+  const { reference } = createTaskService({}, await taskSigningKey(path.join(paths.directory, "task-key.json")));
+  const owner = { actor: "owner" };
+  const agent = { ...owner, runRef: reference("ses_routine") };
+  await app.task({ action: "add", input: { title: "Routine", status: "Ready" } }, owner);
+  await app.task({ action: "claim", id: 1 }, agent);
+  if (threadTs) {
+    await app.task({ action: "add", input: { title: "Previous", status: "Ready" } }, owner);
+    await app.task({ action: "claim", id: 2 }, { ...owner, runRef: reference("ses_previous") });
+    await app.task({ action: "edit", id: 2, input: { status: "Done" } }, owner);
+  }
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, undefined);
+  const controller = new AbortController();
+  const run = execute(routine, { signal: controller.signal, abort: reason => controller.abort(reason) });
+  const input = await started.promise;
+  const posted = input.onInteraction({ type: "permission", sessionId: "ses_routine", request: { id: "per_test", permission: "read", patterns: ["file"] }, signal: controller.signal, submit: async () => true });
+  const prefix = "https://example.slack.com/archives/C1/p";
+  await waitFor(async () => (await app.listTaskView())[0].slackThreadUrl === prefix + (threadTs ? "90" : "10"));
+  const before = await readFile(path.join(paths.directory, "tasks.json"), "utf8");
+  await app.taskReview.reply(1, { type: "permission", sessionId: "ses_routine", requestId: "per_test", decision: { type: "reply", reply: "once" } });
+  await posted;
+  assert.equal(updated.length, 1);
+  assert.deepEqual(await app.taskReview.list(), []);
+  assert.equal(await readFile(path.join(paths.directory, "tasks.json"), "utf8"), before);
+  await app.task({ action: "edit", id: 1, input: { status: "Done" } }, agent);
+  result.resolve({ sessionId: "ses_routine", text: "done" });
+  assert.equal((await run).status, "succeeded");
+  const tasks = await app.listTaskView();
+  assert.equal(tasks[0].slackThreadUrl, prefix + (threadTs ? "90" : "20"));
+  if (threadTs) assert.equal(tasks[1].slackThreadUrl, prefix + "90");
+});
+
+test("overlapping routine result bindings retain each displaced task independently of other threads", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-task-rebind-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home, allowedSlackChannelIds: ["C1", "C2"] };
+  const routines = ["middle", "latest", "other"].map(id => normalizeRoutine({ id, prompt: id,
+    schedule: { type: "once", at: "2026-08-29T13:00:00Z" }, timezone: "UTC", destination: { channelId: id === "other" ? "C2" : "C1", threadTs: "9.0" } }, "2026-08-29T12:00:00Z"));
+  await writePrivateJson(paths.config, config);
+  await writePrivateJson(paths.routines, { version: 1, routines });
+  const key = "slack:C1:9.0", otherKey = "slack:C2:9.0";
+  const mappings = new Map([[key, "ses_original"], [otherKey, "ses_otheroriginal"]]);
+  const retained = Promise.withResolvers(), release = Promise.withResolvers();
+  const posts = [], retired = [];
+  let execute, configReads = 0;
+  const app = await startPipa({ paths, config, routinesEnabled: true,
+    async loadCurrentConfig() {
+      if (++configReads === 1) { retained.resolve(); await release.promise; }
+      return config;
+    },
+    createRoutineScheduler(options) { execute = options.execute; return { start() {}, stop() {}, async drain() {} }; },
+    chat: { onNewMention() {}, onSubscribedMessage() {}, thread: id => ({ ...slackInteractionThread({ id }), post: async message => { posts.push(message.markdown); return { id: "10.0" }; } }), async initialize() {}, async shutdown() {} },
+    checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [...mappings.keys()], get: id => mappings.get(id), set: async (id, value) => mappings.set(id, value) },
+    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, async retireRoutineObserver(id) { retired.push(id); },
+      async runTurn(input) { const sessionId = `ses_${input.prompt}`; await input.onSession(sessionId); return { sessionId, text: input.prompt }; } },
+  });
+  const runs = [];
+  t.after(async () => { release.resolve(); await Promise.allSettled(runs); await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const { taskSigningKey, createTaskService } = await import("../src/task-service.mjs");
+  const { reference } = createTaskService({}, await taskSigningKey(path.join(paths.directory, "task-key.json")));
+  const owner = { actor: "owner" };
+  for (const session of ["original", "middle", "latest", "otheroriginal", "other"]) {
+    const task = await app.task({ action: "add", input: { title: session, status: "Ready" } }, owner);
+    await app.task({ action: "claim", id: task.id }, { ...owner, runRef: reference(`ses_${session}`) });
+    await app.task({ action: "edit", id: task.id, input: { status: "Done" } }, owner);
+  }
+  const run = routine => {
+    const controller = new AbortController();
+    const result = execute(routine, { signal: controller.signal, abort: reason => controller.abort(reason) });
+    runs.push(result);
+    return result;
+  };
+  run(routines[0]);
+  await retained.promise;
+  run(routines[1]);
+  await waitFor(() => posts.includes("latest"));
+  // A different destination can finish while the first destination is waiting.
+  run(routines[2]);
+  await waitFor(() => mappings.get(otherKey) === "ses_other");
+  release.resolve();
+  assert.deepEqual((await Promise.all(runs)).map(outcome => outcome.status), ["succeeded", "succeeded", "succeeded"]);
+  assert.equal(mappings.get(key), "ses_latest");
+  assert.deepEqual(retired.sort(), ["ses_middle", "ses_original", "ses_otheroriginal"]);
+  assert.deepEqual((await app.listTaskView()).map(task => task.slackThreadUrl), [
+    ...Array(3).fill("https://example.slack.com/archives/C1/p90"), ...Array(2).fill("https://example.slack.com/archives/C2/p90"),
+  ]);
+});

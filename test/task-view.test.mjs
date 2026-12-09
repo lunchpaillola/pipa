@@ -20,6 +20,8 @@ test('task view is lazy, restricted to authenticated local browser operations an
   const release = await acquireInstanceLock(paths.lock);
   const store = createTaskStore(path.join(paths.directory, 'tasks.json'));
   const { task } = createTaskService(store);
+  await task({ action: 'add', input: { title: 'A', status: 'Ready' } }, { actor: 'owner' });
+  await task({ action: 'comment', id: 1, input: { text: 'note' } }, { actor: 'owner' });
   let pending = true;
   let replies = 0;
   const stop = await startDispatchEndpoint(() => assert.fail('never dispatch'), release.identity.generation, paths, task, {
@@ -58,16 +60,15 @@ test('task view is lazy, restricted to authenticated local browser operations an
   assert.ok(!cleanPage.includes(credential));
   assert.equal((await send('/api/tasks', 'GET', undefined, { 'sec-fetch-site': 'cross-site' })).status, 403);
   const oversized = await new Promise((resolve, reject) => {
-    request(origin + '/api/tasks', { method: 'POST', headers: { authorization, origin, 'content-type': 'application/json', 'content-length': constants.MAX_STRING_LENGTH + 1 } }, res => { res.resume(); resolve(res.statusCode); }).on('error', reject).end();
+    request(origin + '/api/tasks/1/interactions', { method: 'POST', headers: { authorization, origin, 'content-type': 'application/json', 'content-length': constants.MAX_STRING_LENGTH + 1 } }, res => { res.resume(); resolve(res.statusCode); }).on('error', reject).end();
   });
   assert.equal(oversized, 413);
-  assert.equal((await send('/api/tasks', 'POST', { title: 'A' }, { origin: 'https://elsewhere.invalid' })).status, 403);
-  assert.equal((await send('/api/tasks', 'POST', { title: 'A' }, { origin: 'null' })).status, 403);
-  assert.equal((await send('/api/tasks', 'POST', { title: 'A', status: 'Ready' })).status, 400);
-  assert.equal((await send('/api/tasks', 'POST', { title: 'A' })).status, 200);
-  assert.equal((await send('/api/tasks/1', 'PATCH', { status: 'Ready' })).status, 200);
-  assert.equal((await send('/api/tasks/1', 'PATCH', { status: 'Running' })).status, 400);
-  assert.equal((await send('/api/tasks/1/comments', 'POST', { text: 'note' })).status, 200);
+  assert.equal((await send('/api/tasks/1/interactions', 'POST', {}, { origin: 'https://elsewhere.invalid' })).status, 403);
+  assert.equal((await send('/api/tasks/1/interactions', 'POST', {}, { origin: 'null' })).status, 403);
+  assert.equal((await send('/api/tasks/1/interactions', 'POST', {})).status, 400);
+  assert.equal((await send('/api/tasks', 'POST', { title: 'A' })).status, 404);
+  assert.equal((await send('/api/tasks/1', 'PATCH', { status: 'Done' })).status, 404);
+  assert.equal((await send('/api/tasks/1/comments', 'POST', { text: 'note' })).status, 404);
   assert.equal((await send('/api/tasks/1/claim', 'POST', {})).status, 404);
   assert.equal((await send('/', 'POST', [])).status, 404);
   const snapshot = await (await send('/api/tasks')).json();

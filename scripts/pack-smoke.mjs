@@ -33,6 +33,11 @@ try {
   if (typeof packedModels.createModelPicker !== "function") throw new Error("Packed model picker is unavailable.");
   const packedRestart = await import(pathToFileURL(path.join(installedRoot, "src", "restart.mjs")).href);
   if (typeof packedRestart.startRestartWatcher !== "function" || typeof packedRestart.runRestartWorker !== "function") throw new Error("Packed restart worker is unavailable.");
+  const { taskPage } = await import(pathToFileURL(path.join(installedRoot, "src", "task-page.mjs")).href);
+  const taskHtml = taskPage();
+  assert.match(taskHtml, /<title>Pipa tasks<\/title>/);
+  assert.match(taskHtml, /<script type="module">/);
+  assert.doesNotMatch(taskHtml, /<(?:script|link)\b[^>]*(?:src|href)=/i);
   const installedCli = path.join(installedRoot, "bin", "pipa.mjs");
 
   const v1 = await fakeEngine("1.19.0");

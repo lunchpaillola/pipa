@@ -52,7 +52,50 @@ export async function startPipa(options = {}) {
   options.signal?.throwIfAborted();
   warnMissingSlackScopes(slackAuth, options.warn);
   const sessionStore = options.sessionStore ?? await createSessionStore(paths.sessions);
-  const tasks = createTaskService(createTaskStore(path.join(paths.directory, "tasks.json")), await taskSigningKey(path.join(paths.directory, "task-key.json")));
+  const taskStore = createTaskStore(path.join(paths.directory, "tasks.json"));
+  const tasks = createTaskService(taskStore, await taskSigningKey(path.join(paths.directory, "task-key.json")));
+  const concreteThread = key => /^slack:([CG][A-Z0-9]+):(\d+\.\d+)$/u.exec(key ?? "");
+  const mappedThreads = id => sessionStore.keys().filter(key => concreteThread(key) && sessionStore.get(key) === id);
+  const allowedThread = (key, current) => {
+    const match = concreteThread(key);
+    return match && (!current.allowedSlackChannelIds?.length || current.allowedSlackChannelIds.includes(match[1])) ? match : null;
+  };
+  const retainThread = (task, key) => taskStore.retainThread(task.id, task.sessionId, task.history.findLastIndex(event => event.action === "claim"), key);
+  const bindingTails = new Map();
+  async function bindSession(key, id, isCurrent = () => true) {
+    // Routine results and conversation turns can rebind the same thread concurrently.
+    const binding = (bindingTails.get(key) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+      if (!isCurrent()) return;
+      const previous = sessionStore.get(key);
+      if (previous && previous !== id && mappedThreads(previous).length === 1 && concreteThread(key)) {
+        try {
+          const current = await loadCurrentConfig();
+          if (allowedThread(key, current)) {
+            for (const task of await taskStore.list()) if (task.sessionId === previous) await retainThread(task, key);
+          }
+        } catch { options.warn?.("Could not retain the previous task Slack thread."); }
+      }
+      if (!isCurrent()) return;
+      await sessionStore.set(key, id);
+      return previous;
+    });
+    bindingTails.set(key, binding);
+    try { return await binding; }
+    finally { if (bindingTails.get(key) === binding) bindingTails.delete(key); }
+  }
+  const nonOwnerSessionAuthor = (author, task) => typeof author === "string" && author !== "profile owner"
+    && (/^ses_[A-Za-z0-9]+$/u.test(author) || task.history.some(event => event.action === "claim" && event.sessionId === author));
+  async function listTaskView() {
+    const current = await loadCurrentConfig();
+    return (await tasks.task({ action: "list" }, { actor: "owner" })).map(task => {
+      const { slackThreadKey, ...record } = task;
+      const mappings = task.sessionId ? mappedThreads(task.sessionId) : [];
+      const key = mappings.length === 1 ? mappings[0] : mappings.length === 0 && task.sessionId ? slackThreadKey : undefined;
+      const match = allowedThread(key, current);
+      return { ...record, ...(match ? { slackThreadUrl: new URL(`/archives/${match[1]}/p${match[2].replace(".", "")}`, slackAuth.url || "https://app.slack.com").href } : {}),
+        comments: task.comments.map(comment => ({ ...comment, ...(nonOwnerSessionAuthor(comment.author, task) ? { displayAuthor: current.botName } : {}) })) };
+    });
+  }
   options.signal?.throwIfAborted();
   const state = options.state ?? createMemoryState();
   const chat = options.chat ?? new Chat({
@@ -90,7 +133,7 @@ export async function startPipa(options = {}) {
     await withTimeout(server?.wait(), options.shutdownTimeoutMs ?? 15_000, "OpenCode shutdown timed out.").catch(() => undefined);
     throw error;
   }
-  const runner = createConversationRunner({ sessionStore, abortTurn: executor.abortTurn,
+  const runner = createConversationRunner({ sessionStore, bindSession, abortTurn: executor.abortTurn,
     interruptPrevious: () => !executor.capabilities?.backgroundResponses, runTurn: async (input) => {
     const { prepareTurn, ...turn } = input;
     const prepared = await prepareTurn(input.signal);
@@ -175,6 +218,18 @@ export async function startPipa(options = {}) {
           if (!isDispatch && firstDelivery) interaction.settled?.then(() => { expired = true; });
           return interactions.onInteraction({
             thread: target,
+            async beforePost() {
+              try {
+                if (mappedThreads(interaction.sessionId).length) return;
+                const matches = (await taskStore.list()).filter(task => ["Running", "Review"].includes(task.status) && task.sessionId === interaction.sessionId);
+                if (matches.length !== 1) return;
+                return async key => {
+                  try {
+                    if (mappedThreads(interaction.sessionId).length === 0 && allowedThread(key, await loadCurrentConfig())) await retainThread(matches[0], key);
+                  } catch { options.warn?.("Could not retain the task Slack interaction thread."); }
+                };
+              } catch { options.warn?.("Could not read tasks for Slack thread association."); }
+            },
             authorize: () => authorizeInteraction(() => !isDispatch && firstDelivery && (delivering || expired)),
             ...(isDispatch && firstDelivery ? { resolveThread: interactionThread, reauthorizeSubmission: true } : {}),
             loadAllowedUserIds: async (current) => (isDispatch ? current : await loadConfig(paths.config)).allowedSlackUserIds ?? [],
@@ -216,14 +271,13 @@ export async function startPipa(options = {}) {
         const resultThread = chat.thread(key);
         if (isDispatch) outcome.threadUrl = new URL(`/archives/${channelId}/p${resultThreadTs.replace(".", "")}`, slackAuth.url || "https://app.slack.com").href;
         if (result.sessionId) {
-          const previous = !isDispatch && firstDelivery && threadTs ? sessionStore.get(key) : null;
-          await sessionStore.set(key, result.sessionId);
+          const previous = await bindSession(key, result.sessionId);
           try {
             await resultThread.subscribe();
             linkedThread = resultThread;
             firstDelivery?.resolve(resultThread);
           } finally {
-            if (previous && previous !== result.sessionId) await executor.retireRoutineObserver?.(previous);
+            if (!isDispatch && firstDelivery && threadTs && previous && previous !== result.sessionId) await executor.retireRoutineObserver?.(previous);
           }
         }
         return resultThread;
@@ -518,6 +572,7 @@ export async function startPipa(options = {}) {
     dispatch,
     task: tasks.task,
     taskReview: interactions.taskReview,
+    listTaskView,
     server: server ? { baseUrl: server.baseUrl, owned: server.owned } : null,
     async wait() {
       try {
@@ -715,12 +770,16 @@ export function createPendingInteractions(allowedUserIds = [], listTasks = async
       await queueThread(context.thread.id);
       if (entry.decision === undefined) {
         await entry.authorize?.();
+        const retainReceipt = await context.beforePost?.();
         entry.message = await postInteraction(context.thread, entry, context.resolveThread && (() => {
           const target = context.resolveThread();
           return target?.then ? target.then(changeDestination) : changeDestination(target);
         }));
         if (!entry.message) entry.resolve({ type: "cancelled" });
-        else if (entry.threadId.endsWith(":")) entry.threadId += entry.message.id;
+        else {
+          if (entry.threadId.endsWith(":")) entry.threadId += entry.message.id;
+          await retainReceipt?.(entry.threadId);
+        }
         if (interaction.signal.aborted) throw interaction.signal.reason;
       }
       const result = await decision;
@@ -1143,7 +1202,7 @@ function displayName(value) {
   return name ? name[0].toUpperCase() + name.slice(1) : "";
 }
 
-export function createConversationRunner({ sessionStore, runTurn, abortTurn = async () => undefined, interruptPrevious = () => true }) {
+export function createConversationRunner({ sessionStore, bindSession = (key, id) => sessionStore.set(key, id), runTurn, abortTurn = async () => undefined, interruptPrevious = () => true }) {
   const latest = new Map();
   const unsettled = new Set();
   let closed = false;
@@ -1196,7 +1255,7 @@ export function createConversationRunner({ sessionStore, runTurn, abortTurn = as
         sessionId: current.sessionId,
         onSession: async (sessionId) => {
           current.sessionId = sessionId;
-          if (isLatest()) await sessionStore.set(conversationKey, sessionId);
+          if (isLatest()) await bindSession(conversationKey, sessionId, isLatest);
           await onSession?.(sessionId, current.controller.signal);
         },
       });
@@ -1211,7 +1270,7 @@ export function createConversationRunner({ sessionStore, runTurn, abortTurn = as
     if (current.controller.signal.aborted) return stopped();
     if (result.sessionId) {
       current.sessionId = result.sessionId;
-      await sessionStore.set(conversationKey, result.sessionId);
+      await bindSession(conversationKey, result.sessionId, isLatest);
     }
     if (!isLatest()) return { superseded: true };
     if (current.controller.signal.aborted) return stopped();

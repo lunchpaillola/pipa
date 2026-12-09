@@ -21,7 +21,7 @@ function validReply(value) {
 }
 
 // Separate listener and credentials: the browser never receives the owner dispatch token.
-export async function startTaskView(task, view) {
+export async function startTaskView(_task, view) {
   const entry = randomBytes(32).toString("hex");
   const sessions = new Set();
   let origin;
@@ -30,7 +30,7 @@ export async function startTaskView(task, view) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(value));
     if (stopping || req.headers.host !== new URL(origin).host) return json(404, { error: "Not found." });
     if (req.method === "GET" && req.url === `/open/${entry}`) {
@@ -45,11 +45,9 @@ export async function startTaskView(task, view) {
       try { return json(200, await view.list()); }
       catch { return json(503, { error: "Could not load tasks. Refresh and try again." }); }
     }
-    const match = /^\/api\/tasks\/([1-9]\d*)(?:\/(comments|interactions))?$/u.exec(req.url);
-    const create = req.url === "/api/tasks" && req.method === "POST";
+    const match = /^\/api\/tasks\/([1-9]\d*)\/interactions$/u.exec(req.url);
     const id = Number(match?.[1]);
-    const route = match?.[2];
-    if (!create && (!Number.isSafeInteger(id) || req.method !== (route ? "POST" : "PATCH"))) return json(404, { error: "Not found." });
+    if (!Number.isSafeInteger(id) || req.method !== "POST") return json(404, { error: "Not found." });
     if (req.headers.origin !== origin || req.headers["content-type"] !== "application/json") return json(403, { error: "Forbidden." });
     let input;
     try {
@@ -69,18 +67,9 @@ export async function startTaskView(task, view) {
       input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch { return json(400, { error: "Invalid request." }); }
     if (stopping) return json(503, { error: "Pipa is stopping." });
-    if (route === "interactions") {
-      if (!validReply(input)) return json(400, { error: "Invalid reply." });
-      try { await view.reply(id, input); return json(200, { ok: true }); }
-      catch { return json(409, { error: "Request could not be answered. Refresh to check whether it is still pending." }); }
-    }
-    const allowed = create ? ["title"] : route === "comments" ? ["text"] : ["title", "description", "category", "source", "resultLinks", "status", "position"];
-    if (!keys(input, allowed) || !Object.keys(input).length || (create && !text(input.title))
-      || (route === "comments" && !text(input.text)) || input.status === "Running") return json(400, { error: "Invalid task fields." });
-    try {
-      await task({ action: create ? "add" : route === "comments" ? "comment" : "edit", ...(create ? {} : { id }), input }, { actor: "owner" });
-      return json(200, { ok: true });
-    } catch { return json(400, { error: "Could not save task. Check the fields and refresh before retrying." }); }
+    if (!validReply(input)) return json(400, { error: "Invalid reply." });
+    try { await view.reply(id, input); return json(200, { ok: true }); }
+    catch { return json(409, { error: "Request could not be answered. Refresh to check whether it is still pending." }); }
   });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   origin = `http://127.0.0.1:${server.address().port}`;
