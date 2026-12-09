@@ -3,8 +3,10 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { createTaskStore } from "../src/tasks.mjs";
 
 const databasePath = (file) => file.replace(/\.json$/u, ".sqlite");
@@ -27,6 +29,34 @@ test("concurrent adds and claims serialize, including named vs next", async (t) 
   assert.equal(remaining[0].id, 2);
   assert.equal(remaining[1], null);
   assert.equal((await store.show(1)).history.filter((event) => event.action === "claim").length, 1);
+});
+
+test("independent processes cannot both claim the same Ready task", { timeout: 10000 }, async (t) => {
+  const file = await fixture(t);
+  const store = createTaskStore(file);
+  await store.add({ title: "Contended", status: "Ready" });
+  const module = new URL("../src/tasks.mjs", import.meta.url).href;
+  const run = promisify(execFile);
+  const contenders = ["session-a", "session-b"].map((session) => run(process.execPath, ["--input-type=module", "-e", `
+    const { createTaskStore } = await import(${JSON.stringify(module)});
+    const gate = new Promise(resolve => process.stdin.once("data", resolve));
+    console.log("ready");
+    await gate;
+    try {
+      const task = await createTaskStore(${JSON.stringify(file)}).claim(1, ${JSON.stringify(session)});
+      console.log(JSON.stringify({ task }));
+    } catch (error) { console.log(JSON.stringify({ error: error.message })); }
+  `], { timeout: 8000 }));
+  // Release both independent stores together; neither shares the parent's mutation queue.
+  await Promise.all(contenders.map(({ child }) => once(child.stdout, "data")));
+  for (const { child } of contenders) child.stdin.end("go");
+  const results = (await Promise.all(contenders)).map(({ stdout }) => JSON.parse(stdout.trim().split("\n").at(-1)));
+  const winners = results.filter((result) => result.task);
+  assert.equal(winners.length, 1);
+  assert.equal(results.find((result) => result.error)?.error, "Task 1 is not Ready.");
+  const saved = await store.show(1);
+  assert.deepEqual(saved, winners[0].task);
+  assert.equal(saved.history.filter((event) => event.action === "claim").length, 1);
 });
 
 test("edit, Ready order, comments, review, completion and reopening keep history", async (t) => {
