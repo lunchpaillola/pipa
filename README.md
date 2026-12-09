@@ -40,7 +40,9 @@ Pipa is free and open source. [Pipa for Teams](https://www.usepipa.com/teams?utm
 
 ## Quickstart
 
-**Runs on** macOS, Linux, and Windows. **Requires** Node.js 22 or newer, [OpenCode](https://opencode.ai) installed and authenticated, and a Slack workspace where you can create an app.
+**Runs on** macOS, Linux, and Windows. **Requires** Node.js 22.13 or newer, [OpenCode](https://opencode.ai) installed and authenticated, and a Slack workspace where you can create an app.
+
+Use a supported Node LTS release. Node 23.0–23.3 require the experimental SQLite flag for shared tasks; upgrade to a supported LTS instead.
 
 ```sh
 npm install --global @usepipa/pipa@latest
@@ -394,6 +396,7 @@ Use the running profile's `PIPA_HOME` (the parent of `.pipa`) for all commands. 
 ```sh
 pipa task add --title "Review onboarding feedback" --status Ready
 pipa task list
+pipa task list --done --limit 25 --offset 0   # recent completions; next page: offset 25
 pipa task claim         # next Ready task; use `claim 42` for a particular ID
 pipa task comment 42 --text "Summarized the three repeated questions."
 pipa task edit 42 --status Review
@@ -401,6 +404,10 @@ pipa task show 42
 ```
 
 Use the ID returned by `add`, not the row number. `edit ID --position 1` moves a Ready task to the front. `edit ID --clear-result-links` removes all result links. Claiming removes it from Ready order without launching an agent. To request a revision, comment on the task and mark it Ready again; its history stays with it. The list does not create a routine, retry interrupted work or restart Pipa.
+
+Plain `list` still returns every task. `list --done` returns only completed tasks, newest actual completion first, with a default page of 50 and a maximum of 100. Pagination uses a zero-based offset; refresh the first page when tasks change.
+
+On the first successful task operation after upgrade, Pipa transactionally imports the profile's existing `tasks.json` into private `tasks.sqlite`. The original JSON is kept unchanged as a pre-migration snapshot and is not updated thereafter. Back up the SQLite database with Pipa stopped before recovery or downgrade; the old JSON does not contain later task changes. A failed import leaves the original snapshot intact and can be retried after its cause is corrected. Do not remove the database to retry an ordinary task failure.
 
 When a Pipa agent runs a task command, it uses its supplied run reference so the task records its OpenCode session. A manual CLI claim is attributed to the profile owner. This is provenance within a trusted local profile, not isolation between processes running as the same user.
 

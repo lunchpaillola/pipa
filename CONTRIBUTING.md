@@ -27,7 +27,7 @@ Issues and focused pull requests are welcome. Open an issue before starting a la
 
 ## Development
 
-Pipa requires Node.js 22 or newer.
+Pipa requires Node.js 22.13 or newer.
 
 ```sh
 npm ci

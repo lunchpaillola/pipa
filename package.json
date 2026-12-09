@@ -27,7 +27,7 @@
     "test:slack:release": "node scripts/slack-release-eval.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "repository": {
     "type": "git",
