@@ -109,6 +109,9 @@ For an existing profile, test `pipa manifest` as a read-only local-template expo
 
 ## Releases
 
+Use the [release notes template](docs/release-notes-template.md) when preparing
+a GitHub release.
+
 Pipa follows Semantic Versioning:
 
 - New backward-compatible capability: minor release (`0.1.0` to `0.2.0`)
