@@ -21,20 +21,23 @@ function validReply(value) {
 }
 
 // Separate listener and credentials: the browser never receives the owner dispatch token.
-export async function startTaskView(_task, view) {
-  const entry = randomBytes(32).toString("hex");
+export async function startTaskView(_task, view, { shared = false } = {}) {
+  const entry = shared ? undefined : randomBytes(32).toString("hex");
+  const sharedSession = shared ? randomBytes(32).toString("hex") : undefined;
   const sessions = new Set();
+  const replyLimit = shared ? 1024 * 1024 : constants.MAX_STRING_LENGTH;
   let origin;
   let stopping = false;
+  let closing;
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
     const json = (status, value) => res.writeHead(status, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(value));
-    if (stopping || req.headers.host !== new URL(origin).host) return json(404, { error: "Not found." });
-    if (req.method === "GET" && req.url === `/open/${entry}`) {
-      const session = randomBytes(32).toString("hex");
+    if (stopping || !origin || req.headers.host !== new URL(origin).host) return json(404, { error: "Not found." });
+    if (req.method === "GET" && req.url === (shared ? "/" : `/open/${entry}`)) {
+      const session = sharedSession ?? randomBytes(32).toString("hex");
       sessions.add(`Bearer ${session}`);
       return res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(taskPage(session));
     }
@@ -56,12 +59,12 @@ export async function startTaskView(_task, view) {
       // JSON.parse needs a JavaScript string; UTF-8 can decode to one code unit per byte.
       const tooLarge = () => {
         res.setHeader("Connection", "close");
-        return json(413, { error: "Request exceeds the platform string limit." });
+        return json(413, { error: shared ? "Request exceeds the shared task reply limit." : "Request exceeds the platform string limit." });
       };
-      if (Number(req.headers["content-length"]) > constants.MAX_STRING_LENGTH) return tooLarge();
+      if (Number(req.headers["content-length"]) > replyLimit) return tooLarge();
       for await (const chunk of req.iterator({ destroyOnReturn: false })) {
         bytes += chunk.length;
-        if (bytes > constants.MAX_STRING_LENGTH) return tooLarge();
+        if (bytes > replyLimit) return tooLarge();
         chunks.push(chunk);
       }
       input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -72,15 +75,26 @@ export async function startTaskView(_task, view) {
     catch { return json(409, { error: "Request could not be answered. Refresh to check whether it is still pending." }); }
   });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  origin = `http://127.0.0.1:${server.address().port}`;
+  const port = server.address().port;
+  if (!shared) origin = `http://127.0.0.1:${port}`;
+  const revoke = () => { stopping = true; sessions.clear(); };
   return {
-    url: `${origin}/open/${entry}`,
-    async stop() {
-      if (stopping) return;
-      stopping = true;
-      const timeout = setTimeout(() => server.closeAllConnections(), 15_000);
-      try { await new Promise((resolve) => server.close(resolve)); }
-      finally { clearTimeout(timeout); }
+    ...(shared ? {
+      port,
+      publish(publicOrigin) {
+        if (origin || stopping) throw new Error("Task sharing is not available.");
+        origin = publicOrigin;
+      },
+      reserveUntilExit() { revoke(); server.closeAllConnections(); server.unref(); },
+    } : { url: `${origin}/open/${entry}` }),
+    revoke,
+    stop() {
+      revoke();
+      if (!closing) {
+        const timeout = setTimeout(() => server.closeAllConnections(), 15_000);
+        closing = new Promise(resolve => server.close(resolve)).finally(() => clearTimeout(timeout));
+      }
+      return closing;
     },
   };
 }
