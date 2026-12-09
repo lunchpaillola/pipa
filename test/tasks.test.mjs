@@ -178,3 +178,20 @@ test("manual owner claim is distinct from verified native session and survives r
   assert.equal(native.sessionId, "session-real");
   assert.equal(native.history.filter((event) => event.action === "claim")[0].owner, "Lola");
 });
+
+test("runtime thread receipt survives Done but cannot attach to a newer claim", async t => {
+  const file = await fixture(t);
+  const store = createTaskStore(file);
+  await store.add({ title: "Receipt", status: "Ready" });
+  const claimed = await store.claim(1, "ses_1");
+  const key = "slack:C1:1.0";
+  const index = claimed.history.length - 1;
+  await store.retainThread(1, claimed.sessionId, index, key);
+  await store.edit(1, { status: "Done" });
+  const replacement = createTaskStore(file);
+  assert.equal((await replacement.show(1)).slackThreadKey, key);
+  await replacement.edit(1, { status: "Ready" });
+  await replacement.claim(1, claimed.sessionId);
+  assert.equal(await replacement.retainThread(1, claimed.sessionId, index, key), null);
+  assert.equal((await replacement.show(1)).slackThreadKey, undefined);
+});

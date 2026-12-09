@@ -107,6 +107,7 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
             state.tasks.push(task);
           }
           if (["Inbox", "Ready"].includes(nextStatus)) {
+            delete task.slackThreadKey;
             task.sessionId = null;
             task.owner = null;
           }
@@ -144,6 +145,17 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
         task.sessionId = sessionId;
         task.owner = owner;
         record(task, { action: "claim", from: "Ready", status: "Running", sessionId, owner });
+        return task;
+      }, true);
+    },
+    // Runtime-only association; a receipt cannot attach to a later claim of the same task.
+    retainThread(taskId, sessionId, claimIndex, key) {
+      return run((state) => {
+        const task = state.tasks.find(entry => entry.id === taskId);
+        if (!task || !nonempty(sessionId) || claimIndex < 0 || !/^slack:[CG][A-Z0-9]+:\d+\.\d+$/u.test(key)
+          || task.sessionId !== sessionId || task.history.findLastIndex(event => event.action === "claim") !== claimIndex
+          || task.slackThreadKey === key) return null;
+        task.slackThreadKey = key;
         return task;
       }, true);
     },

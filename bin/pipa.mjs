@@ -459,7 +459,7 @@ async function start(io) {
       io.output.write("Waiting for OpenCode... Ctrl+C to stop.\n");
       app = await startPipa({ config, signal: startup.signal });
       stopDispatch = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, undefined, app.task, {
-        list: async () => ({ tasks: await app.task({ action: "list" }, { actor: "owner" }), interactions: await app.taskReview.list() }),
+        list: async () => ({ tasks: await app.listTaskView(), interactions: await app.taskReview.list() }),
         reply: app.taskReview.reply,
       });
       io.output.write(app.server.owned

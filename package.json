@@ -24,7 +24,9 @@
     "test:engines": "node scripts/test-opencode-matrix.mjs",
     "test:beta": "node scripts/test-opencode-matrix.mjs --smoke",
     "test:slack:routines": "node scripts/slack-routine-eval.mjs",
-    "test:slack:release": "node scripts/slack-release-eval.mjs"
+    "test:slack:release": "node scripts/slack-release-eval.mjs",
+    "build:task-ui": "node scripts/build-task-ui.mjs",
+    "test:task-ui:native": "node scripts/verification/task-ui-native-browser.mjs"
   },
   "engines": {
     "node": ">=22"
@@ -53,5 +55,17 @@
     "cross-spawn": "7.1.2",
     "luxon": "3.7.2",
     "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@base-ui/react": "1.9.0",
+    "@tailwindcss/vite": "4.3.5",
+    "class-variance-authority": "0.7.1",
+    "cn": "0.5.2",
+    "playwright": "1.56.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "shadcn": "4.23.1",
+    "tailwindcss": "4.3.5",
+    "vite": "7.3.8"
   }
 }
