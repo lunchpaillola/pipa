@@ -21,10 +21,12 @@ jobs:
           test/routines.test.mjs test/opencode-v2.test.mjs test/app.test.mjs
           test/task-page.test.mjs test/task-view.test.mjs test/tasks.test.mjs
           test/task-service.test.mjs test/task-cli.test.mjs
+          test/task-share.test.mjs
       - name: Task UI browser verification
         run: |
           CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable)"
           test -x "$CHROME_BIN"
           export CHROME_BIN
           node scripts/verification/task-page-browser.mjs
+          node scripts/verification/task-share-browser.mjs
           npm run test:task-ui:native

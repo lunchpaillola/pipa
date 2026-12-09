@@ -38,7 +38,21 @@ try {
   assert.match(taskHtml, /<title>Pipa tasks<\/title>/);
   assert.match(taskHtml, /<script type="module">/);
   assert.doesNotMatch(taskHtml, /<(?:script|link)\b[^>]*(?:src|href)=/i);
+  const { shareTaskView } = await import(pathToFileURL(path.join(installedRoot, "src", "task-share.mjs")).href);
+  assert.equal(typeof shareTaskView, "function");
   const installedCli = path.join(installedRoot, "bin", "pipa.mjs");
+  assert.match((await run(process.execPath, [installedCli, "task", "--help"])).stdout, /share --public/u);
+  await assert.rejects(run(process.execPath, [installedCli, "task", "share"]), /share --public/u);
+  await run(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { create } from "@opentunnel/client";
+    const sdk = create({ api: "http://127.0.0.1:1" });
+    const abort = new AbortController();
+    abort.abort(new Error("offline-only"));
+    await assert.rejects(sdk.tunnel.connect({ routes: { fixture: "127.0.0.1:1" }, signal: abort.signal, onRouteConflict: "fail" }), /offline-only/);
+    await sdk.dispose();
+  `], runtime.env, "", installedRoot);
+  console.log("Packed task sharing and released SDK cancellation API passed (no tunnel attach).");
 
   const v1 = await fakeEngine("1.19.0");
   await smokeCli(installedCli, v1.fakeBin);

@@ -1,10 +1,11 @@
 import { parseArgs } from "node:util";
-import { requestTask, requestTaskView } from "./dispatch.mjs";
+import { requestTask, requestTaskView, requestTaskShare } from "./dispatch.mjs";
 
 const help = `Usage: pipa task <command> [--json]
   add --title <text> [--description <text>] [--category <text>] [--source <text>] [--status Inbox|Ready] [--result-link <url> ...]
   list [--done [--limit <1-100>] [--offset <number>]]
   open
+  share --public  (share the task watchtower; anyone with the URL can use its supported actions)
   show <id>
   edit <id> [--title <text>] [--description <text>] [--category <text>] [--source <text>] [--status <status>] [--position <number>] [--result-link <url> ... | --clear-result-links]
   claim [<id>|next]
@@ -37,6 +38,10 @@ export async function taskCli(argv, io, openUrl) {
     catch { io.output.write(`Could not open the browser. Open this private local link: ${url}\n`); return; }
     io.output.write("Opened the local task view.\n");
     return;
+  }
+  if (action === "share") {
+    if (argv.length !== 2 || argv[1] !== "--public") invalid("Usage: pipa task share --public");
+    return followTaskShare(io.output);
   }
   if (!Object.hasOwn(optionsByAction, action)) invalid("Unknown task command. See pipa task --help.");
   const fields = optionsByAction[action];
@@ -90,4 +95,22 @@ export async function taskCli(argv, io, openUrl) {
   if (runRef) body.runRef = runRef;
   const result = await requestTask(body);
   io.output.write(`${values.json ? JSON.stringify({ ok: true, result }) : JSON.stringify(result, null, 2)}\n`);
+}
+
+// Keep the private owner lease open for exactly the foreground command lifetime.
+async function followTaskShare(output) {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  try {
+    const response = await requestTaskShare(undefined, controller.signal);
+    for await (const chunk of response) output.write(chunk);
+  } catch {
+    if (!controller.signal.aborted) throw new Error("Task sharing failed.");
+  } finally {
+    controller.abort();
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
 }

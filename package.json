@@ -50,6 +50,7 @@
     "@json-render/chat": "0.23.2",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@opencode/client": "2.0.29",
+    "@opentunnel/client": "0.7.0",
     "@slack/web-api": "7.19.0",
     "chat": "4.43.0",
     "cross-spawn": "7.1.2",

@@ -280,18 +280,36 @@ To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTIN
 ### Open the local task list
 
 With your local Socket profile already running, use `pipa task open` on the same
-computer. Pipa opens a private browser view of the existing task list. Add tasks
-to Inbox, edit and reorder Ready tasks, post comments, and respond to live,
-eligible OpenCode permissions, questions and forms. Refresh to see updates.
-This view does not launch agents, claim tasks or dispatch work.
+computer. Pipa opens a private task watchtower with task details, comments,
+completed history and live, eligible OpenCode permissions, questions and forms.
+The watchtower updates automatically. Use the task CLI to add, edit, reorder,
+comment on and claim tasks. This view does not launch agents or dispatch work.
 
 The view is served by the running profile on `127.0.0.1` and stops with it.
 If the browser cannot open automatically, the command prints a private local
 link; do not share it. The browser view fits phone-sized screens, but another
-phone or computer cannot reach your host's loopback address. Remote access,
-public tunnels and shared login are not provided. Opening the private link
+phone or computer cannot reach your host's loopback address. Remote access
+to this private owner view is not provided. Opening the private link
 clears it from the address bar. The tab keeps its access through reloads
 without a browser cookie. The link and access expire when the profile stops.
+
+### Open the task watchtower on another device
+
+With the Socket profile already running, explicitly enable task sharing:
+
+```sh
+pipa task share --public
+```
+
+The command prints an OpenTunnel HTTPS URL. Open that URL on your phone or
+another browser to use the same task watchtower, including its supported
+permission, question and form replies. No additional login or pairing is needed.
+
+Keep the URL private: anyone who has it can view tasks and perform eligible
+task actions while sharing is active. Keep the command running and press Ctrl+C
+to stop sharing. No tunnel starts by default. Sharing forwards only a separate
+task UI listener, never the local owner listener, dispatch or OpenCode service.
+Stopping cannot retract information already viewed or reverse accepted actions.
 
 ### Dispatch tasks in parallel
 
