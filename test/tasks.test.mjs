@@ -211,7 +211,25 @@ test("manual owner claim is distinct from verified native session and survives r
   assert.equal(native.sessionId, "session-real");
   assert.equal(native.history.filter((event) => event.action === "claim")[0].owner, "Lola");
 });
-
+test("runtime thread receipt survives Done but cannot attach to a newer claim", async t => {
+  const file = await fixture(t);
+  const store = createTaskStore(file);
+  await store.add({ title: "Receipt", status: "Ready" });
+  const claimed = await store.claim(1, "ses_1");
+  const key = "slack:C1:1.0";
+  const index = claimed.history.length - 1;
+  await store.retainThread(1, claimed.sessionId, index, key);
+  const associated = await store.show(1);
+  assert.deepEqual(associated.history, claimed.history);
+  assert.equal(associated.updatedAt, claimed.updatedAt);
+  await store.edit(1, { status: "Done" });
+  const replacement = createTaskStore(file);
+  assert.equal((await replacement.show(1)).slackThreadKey, key);
+  await replacement.edit(1, { status: "Ready" });
+  await replacement.claim(1, claimed.sessionId);
+  assert.equal(await replacement.retainThread(1, claimed.sessionId, index, key), null);
+  assert.equal((await replacement.show(1)).slackThreadKey, undefined);
+});
 test("legacy import retains exact records and next ID; Done pages use completion not edits", async (t) => {
   const file = await fixture(t);
   const make = (id, status, at) => ({ id, title: `Task ${id}`, description: "", category: null, source: null,
@@ -221,6 +239,14 @@ test("legacy import retains exact records and next ID; Done pages use completion
       { action: "status", from: "Inbox", status, at }] });
   const legacy = { nextId: 20, tasks: [make(8, "Ready", "2026-01-02T00:00:00.000Z"),
     make(4, "Done", "2026-02-01T00:00:00.000Z"), make(2, "Done", "2026-03-01T00:00:00.000Z")] };
+  const linked = legacy.tasks[1];
+  linked.sessionId = "ses_legacy";
+  linked.slackThreadKey = "slack:C1:1.0";
+  linked.history = [
+    { action: "add", status: "Ready", at: linked.createdAt },
+    { action: "claim", from: "Ready", status: "Running", sessionId: linked.sessionId, owner: null, at: linked.createdAt },
+    { action: "status", from: "Running", status: "Done", at: "2026-02-01T00:00:00.000Z" },
+  ];
   const original = JSON.stringify(legacy, null, 2);
   await writeFile(file, original, { mode: 0o600 });
   const store = createTaskStore(file);
@@ -232,12 +258,17 @@ test("legacy import retains exact records and next ID; Done pages use completion
   assert.equal((await store.add({ title: "New" })).id, 20);
   assert.equal(await readFile(file, "utf8"), original);
   assert.equal((await createTaskStore(file).show(20)).title, "New");
+  assert.equal((await createTaskStore(file).show(linked.id)).slackThreadKey, linked.slackThreadKey);
   await store.edit(2, { status: "Review" });
   assert.deepEqual((await store.listDone()).map((task) => task.id), [4]);
   await store.edit(2, { status: "Done" });
   assert.deepEqual((await store.listDone()).map((task) => task.id), [2, 4]);
   await assert.rejects(store.listDone({ limit: 101 }), /Invalid Done page/);
   await assert.rejects(store.listDone({ offset: -1 }), /Invalid Done page/);
+  await store.edit(linked.id, { status: "Ready" });
+  const reclaimed = await store.claim(linked.id, linked.sessionId);
+  assert.equal(await store.retainThread(linked.id, linked.sessionId, 1, linked.slackThreadKey), null);
+  assert.equal(reclaimed.slackThreadKey, undefined);
 });
 
 test("process killed during actual migration rolls back and reimports the unchanged snapshot", async (t) => {

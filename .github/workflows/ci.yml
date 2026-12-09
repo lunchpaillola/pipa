@@ -13,9 +13,18 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run build:task-ui -- --check
       - name: Test
         run: >-
           node --test --test-concurrency=1
           test/state.test.mjs test/slack-actions.test.mjs
           test/routines.test.mjs test/opencode-v2.test.mjs test/app.test.mjs
-          test/tasks.test.mjs test/task-service.test.mjs test/task-cli.test.mjs
+          test/task-page.test.mjs test/task-view.test.mjs test/tasks.test.mjs
+          test/task-service.test.mjs test/task-cli.test.mjs
+      - name: Task UI browser verification
+        run: |
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable)"
+          test -x "$CHROME_BIN"
+          export CHROME_BIN
+          node scripts/verification/task-page-browser.mjs
+          npm run test:task-ui:native

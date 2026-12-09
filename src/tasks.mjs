@@ -175,6 +175,7 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
             db.prepare("UPDATE tasks SET position = ? WHERE id = ?").run(appendPosition(db), id);
           }
           if (["Inbox", "Ready"].includes(nextStatus)) {
+            delete task.slackThreadKey;
             task.sessionId = null;
             task.owner = null;
           }
@@ -218,6 +219,20 @@ export function createTaskStore(file = path.join(pipaPaths().directory, "tasks.j
         task.sessionId = sessionId;
         task.owner = owner;
         record(task, { action: "claim", from: "Ready", status: "Running", sessionId, owner });
+        saveTask(db, task);
+        return task;
+      });
+    },
+    // Runtime-only association; a receipt cannot attach to a later claim of the same task.
+    retainThread(taskId, sessionId, claimIndex, key) {
+      return run((db) => {
+        if (!Number.isSafeInteger(taskId) || taskId < 1) return null;
+        const row = db.prepare("SELECT body FROM tasks WHERE id = ?").get(taskId);
+        const task = row && JSON.parse(row.body);
+        if (!task || !nonempty(sessionId) || claimIndex < 0 || !/^slack:[CG][A-Z0-9]+:\d+\.\d+$/u.test(key)
+          || task.sessionId !== sessionId || task.history.findLastIndex(event => event.action === "claim") !== claimIndex
+          || task.slackThreadKey === key) return null;
+        task.slackThreadKey = key;
         saveTask(db, task);
         return task;
       });

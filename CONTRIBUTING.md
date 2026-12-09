@@ -37,6 +37,8 @@ npm run test:pack
 
 Keep changes small, include a regression test for behavior changes, and never commit Slack tokens or files from `~/.pipa`.
 
+The local task view uses a checked-in, self-contained shadcn build. After changing `src/task-ui/` source, run `npm run build:task-ui` and commit `src/task-ui/bundle.html` alongside the source. `npm run build:task-ui -- --check` verifies freshness without writing. The browser regression is `node scripts/verification/task-page-browser.mjs` (Google Chrome, or set `CHROME_BIN`). The optional `npm run test:task-ui:native` browser suite tests the checked-in bundle through Playwright and local Chrome; set `CHROME_BIN` on non-macOS hosts. The browser suites are opt-in locally; `npm test` retains Node’s ordinary test discovery. CI runs both browser suites using its installed Chrome. Runtime clients do not need build dependencies or network-loaded assets.
+
 Pull requests run one Linux CI job covering state, Slack actions and replies,
 routines, and the OpenCode v2 adapter. There is no repeat run on `main` or before npm publish.
 `npm test` and `npm run test:pack` remain available for local verification. Add
