@@ -108,17 +108,18 @@ test("failed writes do not acknowledge, commit or poison subsequent operations",
   const store = createTaskStore(file);
   assert.deepEqual(await store.list(), []);
   const db = new DatabaseSync(databasePath(file));
-  t.after(() => db.close());
-  db.exec("CREATE TRIGGER fail_add BEFORE UPDATE ON task_metadata BEGIN SELECT RAISE(ABORT, 'disk error'); END");
-  await assert.rejects(store.add({ title: "Lost", status: "Ready" }), /disk error/);
-  assert.deepEqual(await store.list(), []);
-  db.exec("DROP TRIGGER fail_add");
-  assert.equal((await store.add({ title: "Saved", status: "Ready" })).id, 1);
-  db.exec("CREATE TRIGGER fail_claim BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'disk error'); END");
-  await assert.rejects(store.claim(null, "session-a"), /disk error/);
-  assert.equal((await store.show(1)).status, "Ready");
-  db.exec("DROP TRIGGER fail_claim");
-  assert.equal((await store.claim(null, "session-b")).sessionId, "session-b");
+  try {
+    db.exec("CREATE TRIGGER fail_add BEFORE UPDATE ON task_metadata BEGIN SELECT RAISE(ABORT, 'disk error'); END");
+    await assert.rejects(store.add({ title: "Lost", status: "Ready" }), /disk error/);
+    assert.deepEqual(await store.list(), []);
+    db.exec("DROP TRIGGER fail_add");
+    assert.equal((await store.add({ title: "Saved", status: "Ready" })).id, 1);
+    db.exec("CREATE TRIGGER fail_claim BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'disk error'); END");
+    await assert.rejects(store.claim(null, "session-a"), /disk error/);
+    assert.equal((await store.show(1)).status, "Ready");
+    db.exec("DROP TRIGGER fail_claim");
+    assert.equal((await store.claim(null, "session-b")).sessionId, "session-b");
+  } finally { db.close(); }
 });
 
 test("invalid inputs and corrupt storage fail without overwriting data", async (t) => {
@@ -306,4 +307,15 @@ test("Done query defaults to a bounded page without changing full list or show",
   assert.equal((await store.listDone({ limit: 100, offset: 50 })).length, 70);
   assert.equal((await store.list()).length, 120);
   assert.deepEqual(await store.show(1), tasks[0]);
+  const db = new DatabaseSync(databasePath(file));
+  try {
+    const donePlan = db.prepare("EXPLAIN QUERY PLAN SELECT body FROM tasks WHERE status = 'Done' ORDER BY completed DESC, id DESC LIMIT ? OFFSET ?")
+      .all(1, 0).map((row) => row.detail).join("\n");
+    assert.match(donePlan, /USING INDEX tasks_done/u);
+    assert.doesNotMatch(donePlan, /TEMP B-TREE/u);
+    const readyPlan = db.prepare("EXPLAIN QUERY PLAN SELECT body FROM tasks WHERE status = 'Ready' ORDER BY position LIMIT 1")
+      .all().map((row) => row.detail).join("\n");
+    assert.match(readyPlan, /USING INDEX tasks_status_order/u);
+    assert.doesNotMatch(readyPlan, /TEMP B-TREE/u);
+  } finally { db.close(); }
 });

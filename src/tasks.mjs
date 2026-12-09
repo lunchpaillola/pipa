@@ -93,7 +93,7 @@ function initialize(db, legacy) {
     );
     CREATE INDEX tasks_order ON tasks(position);
     CREATE INDEX tasks_status_order ON tasks(status, position);
-    CREATE INDEX tasks_done ON tasks(completed DESC, id DESC) WHERE status = 'Done';
+    CREATE INDEX tasks_done ON tasks(status, completed DESC, id DESC) WHERE status = 'Done';
   `);
   db.prepare("INSERT INTO task_metadata VALUES (?)").run(state.nextId);
   for (const [index, task] of state.tasks.entries()) insertTask(db, task, index + 1);
