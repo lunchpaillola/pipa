@@ -112,6 +112,9 @@ h1:focus {
   color: var(--attention);
   padding: 0 12px;
 }
+.needs .muted {
+  color: var(--attention-secondary);
+}
 .group,
 .comment-group {
   gap: 0 !important;

@@ -43,7 +43,8 @@ test(
       ],
     };
     const comment =
-      "Read (https://example.com/a_(b)), then https://example.com/path?x=1&y=2; finally https://example.com/end.";
+      "Read (https://example.com/a_(b)), then https://example.com/path?x=1&y=2; finally https://example.com/end. Wrapped https://example.com/trim_(keep)" +
+      ")".repeat(256) + ".";
     task.comments = [{ text: comment, displayAuthor: "Chopper" }];
     const completed = Array.from({ length: 12 }, (_, i) => ({
       ...task,
@@ -69,9 +70,9 @@ test(
         res.setHeader("Content-Type", "application/json");
         if (req.method === "GET") {
           if (pollFails) {
-            res.writeHead(503);
+            res.writeHead(typeof pollFails === "string" ? 404 : 503);
             return res.end(
-              JSON.stringify({ error: "Temporary task polling error" }),
+              JSON.stringify({ error: typeof pollFails === "string" ? pollFails : "Temporary task polling error" }),
             );
           }
           return res.end(
@@ -150,7 +151,8 @@ test(
           assert.ok(await actions.count());
           for (const action of await actions.all()) {
             assert.notEqual(await action.getAttribute("data-variant"), "link");
-            assert.ok((await action.boundingBox()).height >= 44);
+            const box = await action.boundingBox();
+            assert.ok(box && box.height >= 44, "Visible action must be at least 44px tall");
             assert.equal(
               await action.evaluate(
                 (e) => getComputedStyle(e).textDecorationLine,
@@ -208,6 +210,17 @@ test(
           (token) => sessionStorage.setItem("pipa-task-session", token),
           credential,
         );
+        if (width === 320) {
+          pollFails = "Not found. Run pipa task open.";
+          await page.goto(`http://127.0.0.1:${server.address().port}/`);
+          await page.getByText(pollFails, { exact: true }).waitFor();
+          pollFails = false;
+          await page.locator("#row-1").waitFor({ timeout: 8000 });
+          assert.equal(await page.getByText("Not found. Run pipa task open.").count(), 0);
+          const empty = page.locator(".needs .muted");
+          assert.equal(await empty.evaluate(e => getComputedStyle(e).color), "rgb(15, 52, 51)");
+          assert.notEqual(await empty.evaluate(e => getComputedStyle(e).color), await empty.evaluate(e => getComputedStyle(e.closest(".needs")).backgroundColor));
+        }
         const open = async (type, request, busy = false) => {
           mode = "ok";
           task.title = "Fixture task";
@@ -285,12 +298,15 @@ test(
         await open("permission", { id: "permission" });
         const started = Promise.withResolvers();
         const release = Promise.withResolvers();
+        const staleDelivered = Promise.withResolvers();
         await page.route(
           "**/api/tasks",
           async (route) => {
+            const response = await route.fetch();
             started.resolve();
             await release.promise;
-            await route.continue();
+            await route.fulfill({ response });
+            staleDelivered.resolve();
           },
           { times: 1 },
         );
@@ -302,9 +318,14 @@ test(
           await page.getByRole("button", { name: "Allow once" }).click();
           await response;
           assert.deepEqual(posts, [expected({ type: "reply", reply: "once" })]);
+          // The submission's fresh read must settle while the older response is held.
+          await page.locator(".request").waitFor({ state: "detached" });
         } finally {
           release.resolve();
         }
+        await staleDelivered.promise;
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await page.locator(".request").count(), 0);
         await page.locator(".request").waitFor({ state: "detached" });
         assert.equal(posts.length, 1);
         await open("question", {
@@ -466,6 +487,7 @@ test(
             "https://example.com/a_(b)",
             "https://example.com/path?x=1&y=2",
             "https://example.com/end",
+            "https://example.com/trim_(keep)",
           ],
         );
         assert.ok(
@@ -549,6 +571,8 @@ test(
         await page.goBack();
         await page.locator("#row-1:focus").waitFor();
         await page.getByRole("link", { name: "See all done" }).click();
+        await page.getByRole("heading", { name: "Completed tasks", exact: true }).waitFor();
+        await page.getByText("Page 1 of 2", { exact: true }).waitFor();
         await checkActions();
         await page.getByRole("link", { name: "Next" }).click();
         await page.getByText("Page 2 of 2").waitFor();

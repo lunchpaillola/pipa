@@ -85,16 +85,22 @@ function LinkedText({ text }: { text: string }) {
         let value = part;
         // Keep paired URL delimiters, but leave surrounding prose punctuation outside the link.
         const pairs: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
-        while (value) {
-          const last = value.at(-1)!;
+        const counts = new Map<string, number>();
+        for (const character of value)
+          counts.set(character, (counts.get(character) ?? 0) + 1);
+        let end = value.length;
+        while (end > 0) {
+          const last = value[end - 1];
           const open = pairs[last];
           if (
             /[.,;:!?]/.test(last) ||
-            (open && value.split(last).length > value.split(open).length)
+            (open && (counts.get(last) ?? 0) > (counts.get(open) ?? 0))
           ) {
-            value = value.slice(0, -1);
+            counts.set(last, (counts.get(last) ?? 0) - 1);
+            end--;
           } else break;
         }
+        value = value.slice(0, end);
         return (
           <React.Fragment key={i}>
             <External value={value} />
@@ -204,22 +210,32 @@ function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [route, setRoute] = useState(location.hash);
   const [submissionError, setSubmissionError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState(false);
   const writing = useRef(false);
-  const polling = useRef(false);
+  const polling = useRef<Promise<void> | null>(null);
+  const readGeneration = useRef(0);
   const previousRoute = useRef(route);
   const heading = useRef<HTMLHeadingElement>(null);
-  const refresh = async () => {
-    if (polling.current || writing.current) return;
-    polling.current = true;
+  const readSnapshot = async () => {
+    const generation = readGeneration.current;
     try {
       const next = await request("/api/tasks");
-      if (!writing.current) setSnapshot(next);
-    } catch {
-      // Keep the last good view; the next ordinary poll will refresh it.
-    } finally {
-      polling.current = false;
+      if (generation === readGeneration.current) {
+        setSnapshot(next);
+        setLoadError("");
+      }
+    } catch (error) {
+      if (generation === readGeneration.current)
+        setLoadError(error instanceof Error ? error.message : "Could not load tasks.");
     }
+  };
+  const refresh = () => {
+    if (polling.current || writing.current) return;
+    const work = readSnapshot().finally(() => {
+      if (polling.current === work) polling.current = null;
+    });
+    polling.current = work;
   };
   useEffect(() => {
     void refresh();
@@ -249,6 +265,9 @@ function App() {
   ) {
     if (writing.current || interaction.busy) return;
     writing.current = true;
+    // A write must not wait on a background read or allow its old result to win.
+    readGeneration.current++;
+    polling.current = null;
     setBusy(true);
     setSubmissionError("");
     try {
@@ -261,10 +280,10 @@ function App() {
     } catch (error) {
       setSubmissionError((error as Error).message);
     } finally {
+      await readSnapshot();
       writing.current = false;
       setBusy(false);
     }
-    void refresh();
   }
   const pending = (id: number) =>
     snapshot?.interactions.filter((i) => i.taskId === id) ?? [];
@@ -321,7 +340,7 @@ function App() {
       <main>
         <h1>Tasks</h1>
         {status}
-        <p>Loading tasks…</p>
+        <p>{loadError || "Loading tasks…"}</p>
       </main>
     );
   if (task)

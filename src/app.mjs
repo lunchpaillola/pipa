@@ -1215,10 +1215,12 @@ export function createConversationRunner({ sessionStore, bindSession = (key, id)
     const previous = latest.get(conversationKey);
     const reason = new Error("Pipa replaced this turn with a newer message.");
     if (interruptPrevious()) previous?.controller.abort(reason);
+    const observedMapping = sessionStore.get(conversationKey);
     const turn = {
       controller: new AbortController(),
       generation: (previous?.generation ?? 0) + 1,
-      sessionId: previous?.sessionId ?? sessionStore.get(conversationKey),
+      sessionId: previous?.sessionId ?? observedMapping,
+      observedMapping,
     };
     latest.set(conversationKey, turn);
     unsettled.add(turn);
@@ -1231,6 +1233,13 @@ export function createConversationRunner({ sessionStore, bindSession = (key, id)
   async function execute(conversationKey, current, previous, input, abortReason) {
     const { deliver, deliverFailure, startTyping, onSession, ...turn } = input;
     const isLatest = () => !interruptPrevious() || latest.get(conversationKey)?.generation === current.generation;
+    const persistSession = async sessionId => {
+      // A routine may have rebound the thread since this turn selected its session.
+      const isCurrent = () => isLatest() && sessionStore.get(conversationKey) === current.observedMapping;
+      if (!isCurrent()) return;
+      await bindSession(conversationKey, sessionId, isCurrent);
+      if (sessionStore.get(conversationKey) === sessionId) current.observedMapping = sessionId;
+    };
     const stopped = async () => {
       const error = closeReason ?? current.controller.signal.reason;
       if (!deliverFailure) throw error;
@@ -1242,7 +1251,9 @@ export function createConversationRunner({ sessionStore, bindSession = (key, id)
       if (previous) {
         if (previous.sessionId && interruptPrevious()) await Promise.resolve(abortTurn(previous.sessionId, abortReason)).catch(() => undefined);
         await previous.done.catch(() => undefined);
-        current.sessionId = previous.sessionId ?? current.sessionId;
+        const mapped = sessionStore.get(conversationKey);
+        current.sessionId = mapped === previous.observedMapping ? previous.sessionId ?? mapped : mapped;
+        current.observedMapping = mapped;
       }
       if (!isLatest()) return { superseded: true };
       if (closed) throw closeReason;
@@ -1255,7 +1266,7 @@ export function createConversationRunner({ sessionStore, bindSession = (key, id)
         sessionId: current.sessionId,
         onSession: async (sessionId) => {
           current.sessionId = sessionId;
-          if (isLatest()) await bindSession(conversationKey, sessionId, isLatest);
+          await persistSession(sessionId);
           await onSession?.(sessionId, current.controller.signal);
         },
       });
@@ -1270,7 +1281,7 @@ export function createConversationRunner({ sessionStore, bindSession = (key, id)
     if (current.controller.signal.aborted) return stopped();
     if (result.sessionId) {
       current.sessionId = result.sessionId;
-      await bindSession(conversationKey, result.sessionId, isLatest);
+      await persistSession(result.sessionId);
     }
     if (!isLatest()) return { superseded: true };
     if (current.controller.signal.aborted) return stopped();

@@ -1583,6 +1583,33 @@ test("failed replacement turns do not overwrite the persisted session", async ()
   assert.equal(saved, undefined);
 });
 
+test("a conversation preserves a newer authoritative thread binding", async () => {
+  const sessions = new Map([["A", "ses_original"]]);
+  const started = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const runner = createConversationRunner({
+    sessionStore: {
+      get: key => sessions.get(key),
+      set: async (key, id) => sessions.set(key, id),
+    },
+    async runTurn({ prompt, sessionId, onSession }) {
+      if (prompt === "first") {
+        started.resolve(sessionId);
+        await finished.promise;
+      }
+      await onSession(sessionId);
+      return { text: prompt, sessionId };
+    },
+  });
+  const first = runner.enqueue("A", { prompt: "first" });
+  assert.equal(await started.promise, "ses_original");
+  sessions.set("A", "ses_current");
+  finished.resolve();
+  await first;
+  assert.equal(sessions.get("A"), "ses_current");
+  assert.equal((await runner.enqueue("A", { prompt: "next" })).sessionId, "ses_current");
+});
+
 test("replacement during session persistence suppresses stale delivery", async () => {
   let finishSave;
   let saveStarted;
