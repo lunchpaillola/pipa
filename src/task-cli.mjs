@@ -3,7 +3,7 @@ import { requestTask, requestTaskView } from "./dispatch.mjs";
 
 const help = `Usage: pipa task <command> [--json]
   add --title <text> [--description <text>] [--category <text>] [--source <text>] [--status Inbox|Ready] [--result-link <url> ...]
-  list
+  list [--done [--limit <1-100>] [--offset <number>]]
   open
   show <id>
   edit <id> [--title <text>] [--description <text>] [--category <text>] [--source <text>] [--status <status>] [--position <number>] [--result-link <url> ... | --clear-result-links]
@@ -17,7 +17,7 @@ is not an authenticated run reference. Results are returned as JSON.
 
 const editable = ["title", "description", "category", "source", "result-link"];
 const optionsByAction = {
-  add: [...editable, "status"], list: [], show: [], edit: [...editable, "status", "position", "clear-result-links"], claim: [], comment: ["text"],
+  add: [...editable, "status"], list: ["done", "limit", "offset"], show: [], edit: [...editable, "status", "position", "clear-result-links"], claim: [], comment: ["text"],
 };
 
 function invalid(message) {
@@ -44,7 +44,7 @@ export async function taskCli(argv, io, openUrl) {
   try {
     parsed = parseArgs({ args: argv.slice(1), allowPositionals: true, options: {
       json: { type: "boolean" }, "run-ref": { type: "string" },
-      ...Object.fromEntries(fields.map((key) => [key, { type: key === "clear-result-links" ? "boolean" : "string", ...(key === "result-link" ? { multiple: true } : {}) }])),
+      ...Object.fromEntries(fields.map((key) => [key, { type: ["clear-result-links", "done"].includes(key) ? "boolean" : "string", ...(key === "result-link" ? { multiple: true } : {}) }])),
     } });
   } catch { invalid("Invalid task options. See pipa task --help."); }
   const { values, positionals } = parsed;
@@ -55,7 +55,18 @@ export async function taskCli(argv, io, openUrl) {
     if (positionals.length !== 1 || !/^\d+$/u.test(positionals[0]) || !Number.isSafeInteger(id) || id < 1) invalid("A positive task ID is required.");
     body.id = id;
   } else if (positionals.length) invalid("This task command does not accept an ID.");
-  if (fields.length) {
+  if (action === "list") {
+    if (values.done) {
+      body.action = "listDone";
+      body.input = {};
+      for (const key of ["limit", "offset"]) {
+        if (values[key] === undefined) continue;
+        const number = Number(values[key]);
+        if (!/^\d+$/u.test(values[key]) || !Number.isSafeInteger(number) || (key === "limit" && (number < 1 || number > 100))) invalid("Invalid Done page.");
+        body.input[key] = number;
+      }
+    } else if (values.limit !== undefined || values.offset !== undefined) invalid("Use --done with pagination.");
+  } else if (fields.length) {
     const input = {};
     for (const field of fields) {
       if (values[field] === undefined) continue;

@@ -66,7 +66,7 @@ export async function startDispatchEndpoint(dispatch, generation, paths = pipaPa
         : await dispatch(tasks);
       response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(outcomes));
     } catch (error) {
-      if (taskRoute && /^(Invalid task (status|title|description|category|source|resultLinks)|Invalid Ready position|Use claim to move a task to Running|New task status must be Inbox or Ready|A task title is required|Comment text is required)\.$/u.test(error.message)) {
+      if (taskRoute && /^(Invalid task (status|title|description|category|source|resultLinks)|Invalid Ready position|Invalid Done page|Use claim to move a task to Running|New task status must be Inbox or Ready|A task title is required|Comment text is required)\.$/u.test(error.message)) {
         response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
       } else if (taskRoute && /^(Task \d+ (is not Ready|not found)|Only Ready tasks can be reordered|Unknown or stale task run reference)\.$/u.test(error.message)) {
         response.writeHead(409, { "content-type": "application/json" }).end(JSON.stringify({ error: error.message }));
@@ -163,6 +163,7 @@ function validTaskRequest(value) {
   switch (value.action) {
     case "add": return !hasId && validInput([...fields, "status"]);
     case "list": return !hasId && !hasInput;
+    case "listDone": return !hasId && validInput(["limit", "offset"]);
     case "show": return validId && !hasInput;
     case "edit": return validId && validInput([...fields, "status", "position"]);
     case "claim": return (validId || value.id === null) && !hasInput;

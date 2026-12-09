@@ -44,3 +44,20 @@ test("profile replacement retains attribution and stopping drains accepted mutat
   const replacement = createTaskService({ claim: (_, session) => session }, await taskSigningKey(file));
   assert.equal(await replacement.task({ action: "claim" }, { actor: "owner", runRef: ref }), "continued-session");
 });
+
+test("shutdown drains accepted SQLite task mutations before replacement reads them", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "task-service-drain-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const file = path.join(home, "tasks.json");
+  const service = createTaskService(createTaskStore(file));
+  const context = { actor: "owner" };
+  const pending = [
+    service.task({ action: "add", input: { title: "Queued", status: "Ready" } }, context),
+    service.task({ action: "claim", id: null }, context),
+  ];
+  await service.close();
+  await assert.rejects(service.task({ action: "list" }, context), /stopping/);
+  const [, claim] = await Promise.all(pending);
+  assert.deepEqual(await createTaskStore(file).show(claim.id), claim);
+  assert.equal(claim.status, "Running");
+});

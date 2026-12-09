@@ -25,7 +25,7 @@ async function fixture(t, real = false) {
     calls.push({ input, context });
     return service ? service.task(input, context) : { id: 1 };
   });
-  t.after(async () => { await stop(); await release(); await rm(home, { recursive: true, force: true }); });
+  t.after(async () => { await stop(); await service?.close(); await release(); await rm(home, { recursive: true, force: true }); });
   const endpoint = JSON.parse(await readFile(path.join(paths.directory, "dispatch.json"), "utf8"));
   const post = (body, token = endpoint.token) => fetch(`http://127.0.0.1:${endpoint.port}/tasks`, {
     method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body),
@@ -95,7 +95,41 @@ test("real task CLI persists session claims and clears links with useful validat
   assert.equal(claimed.id, task.id);
   assert.equal(claimed.status, "Running");
   assert.equal(claimed.sessionId, "ses_real");
-  const persisted = JSON.parse(await readFile(file, "utf8")).tasks[0];
+  const persisted = await createTaskStore(file).show(task.id);
   assert.deepEqual(persisted, claimed);
   assert.equal(persisted.history.at(-1).sessionId, "ses_real");
+});
+
+test("real CLI imports legacy snapshot and pages Done without truncating list or losing claims", async (t) => {
+  const { home, service, file } = await fixture(t, true);
+  const make = (id, status, at, extra = {}) => ({
+    id, title: `Legacy ${id}`, description: "Retained", category: null, source: null, resultLinks: ["https://example.com"],
+    status, owner: null, sessionId: null, createdAt: at, updatedAt: "2026-12-01T00:00:00.000Z",
+    comments: [{ text: "prior feedback", author: "profile owner", at }],
+    history: [{ action: "add", status: "Inbox", at }, { action: "status", from: "Inbox", status, at }], ...extra,
+  });
+  const older = make(4, "Done", "2026-08-01T00:00:00.000Z");
+  const newer = make(2, "Done", "2026-09-01T00:00:00.000Z");
+  const claimAt = "2026-10-01T00:00:00.000Z";
+  const running = make(8, "Running", claimAt, { sessionId: "ses_legacy", history: [
+    { action: "add", status: "Ready", at: claimAt },
+    { action: "claim", from: "Ready", status: "Running", sessionId: "ses_legacy", owner: null, at: claimAt },
+  ] });
+  const ready = make(6, "Ready", "2026-10-02T00:00:00.000Z");
+  const original = JSON.stringify({ nextId: 19, tasks: [older, ready, running, newer] });
+  await writeFile(file, original, { mode: 0o600 });
+  const invoke = async (...args) => JSON.parse((await run(process.execPath, [cli, "task", ...args, "--json"],
+    { env: { PATH: process.env.PATH, HOME: home, PIPA_HOME: home, PIPA_TASK_RUN_REF: "" } })).stdout).result;
+  assert.deepEqual(await invoke("list"), [ready, older, running, newer]);
+  assert.deepEqual(await invoke("list", "--done", "--limit", "1"), [newer]);
+  assert.deepEqual(await invoke("list", "--done", "--limit", "1", "--offset", "1"), [older]);
+  const claimed = await invoke("claim", "next", "--run-ref", service.reference("ses_real"));
+  assert.equal(claimed.id, ready.id);
+  assert.equal(claimed.sessionId, "ses_real");
+  assert.equal((await invoke("add", "--title", "Next")).id, 19);
+  assert.equal(await readFile(file, "utf8"), original);
+  const replacement = createTaskStore(file);
+  assert.deepEqual(await replacement.show(running.id), running);
+  assert.deepEqual(await replacement.show(ready.id), claimed);
+  assert.equal((await replacement.list()).length, 5);
 });

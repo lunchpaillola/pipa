@@ -67,7 +67,7 @@ remains false until the complete chosen scope is independently qualified.
 
 ## Versions and capabilities
 
-Pipa requires Node 22 or newer and automatically selects a native v1 or v2 HTTP
+Pipa requires Node 22.13 or newer and automatically selects a native v1 or v2 HTTP
 adapter. The candidate keeps `@opencode/client` pinned to **2.0.29** pending real
 qualification. Native qualification pins are **1.18.35, 1.19.0, 2.0.29 and 2.2.5**;
 **2.2.5** is the current v2 target and **2.0.29** is a historical comparison pin.

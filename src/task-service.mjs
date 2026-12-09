@@ -30,6 +30,7 @@ export function createTaskService(store, key = randomBytes(32)) {
     }
     switch (action) {
       case "list": return store.list();
+      case "listDone": return store.listDone(input);
       case "show": return store.show(id);
       case "add": return store.add(input);
       case "edit": return store.edit(id, input);

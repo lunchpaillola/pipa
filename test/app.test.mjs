@@ -4438,12 +4438,14 @@ for (const threadTs of [null, "9.0"]) test(`routine task thread receipt remains 
   const posted = input.onInteraction({ type: "permission", sessionId: "ses_routine", request: { id: "per_test", permission: "read", patterns: ["file"] }, signal: controller.signal, submit: async () => true });
   const prefix = "https://example.slack.com/archives/C1/p";
   await waitFor(async () => (await app.listTaskView())[0].slackThreadUrl === prefix + (threadTs ? "90" : "10"));
-  const before = await readFile(path.join(paths.directory, "tasks.json"), "utf8");
+  const { createTaskStore } = await import("../src/tasks.mjs");
+  const persisted = createTaskStore(path.join(paths.directory, "tasks.json"));
+  const before = await persisted.list();
   await app.taskReview.reply(1, { type: "permission", sessionId: "ses_routine", requestId: "per_test", decision: { type: "reply", reply: "once" } });
   await posted;
   assert.equal(updated.length, 1);
   assert.deepEqual(await app.taskReview.list(), []);
-  assert.equal(await readFile(path.join(paths.directory, "tasks.json"), "utf8"), before);
+  assert.deepEqual(await persisted.list(), before);
   await app.task({ action: "edit", id: 1, input: { status: "Done" } }, agent);
   result.resolve({ sessionId: "ses_routine", text: "done" });
   assert.equal((await run).status, "succeeded");

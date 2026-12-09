@@ -29,7 +29,7 @@
     "test:task-ui:native": "node scripts/verification/task-ui-native-browser.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "repository": {
     "type": "git",
