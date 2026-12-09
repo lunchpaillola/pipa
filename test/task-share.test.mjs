@@ -75,11 +75,12 @@ async function ownerFixture(t, transport = fakeTransport()) {
   return { ...fixture, transport, home, paths, endpoint, stop };
 }
 
-function send(target, url, route, { method = "GET", authorization, origin, host, body, chunked = false } = {}) {
+function send(target, url, route, { method = "GET", authorization, origin, host, body, chunked = false, contentLength } = {}) {
   return new Promise((resolve, reject) => {
     const req = request(new URL(route, target), { method, agent: false, headers: {
       host: host ?? new URL(url).host, ...(authorization ? { authorization } : {}), ...(origin ? { origin } : {}),
-      ...(body ? { "content-type": "application/json" } : {}), ...(chunked ? { "transfer-encoding": "chunked" } : {}),
+      ...(body || contentLength ? { "content-type": "application/json" } : {}), ...(chunked ? { "transfer-encoding": "chunked" } : {}),
+      ...(contentLength ? { "content-length": contentLength } : {}),
     } }, async res => {
       try { const chunks = []; for await (const chunk of res) chunks.push(chunk); resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString(), headers: res.headers }); }
       catch (error) { reject(error); }
@@ -146,10 +147,12 @@ test("the generated HTTPS URL alone enters the same task page and native actions
   const action = "/api/tasks/1/interactions";
   assert.equal((await send(target, url, action, { method: "POST", authorization: auth, origin: "https://other.invalid", body: decision })).status, 403);
   assert.equal((await send(target, url, action, { method: "POST", origin, body: decision })).status, 404);
-  for (const chunked of [false, true]) {
-    assert.equal((await send(target, url, action, { method: "POST", authorization: auth, origin, chunked,
-      body: { ...decision, decision: { type: "answer", answer: { value: "x".repeat(1024 * 1024) } } } })).status, 413);
-  }
+  const oversized = { ...decision, decision: { type: "answer", answer: { value: "x".repeat(1024 * 1024) } } };
+  // The fixed-length request must be rejected from headers alone, before uploading its body.
+  assert.equal((await send(target, url, action, { method: "POST", authorization: auth, origin,
+    contentLength: Buffer.byteLength(JSON.stringify(oversized)) })).status, 413);
+  assert.equal((await send(target, url, action, { method: "POST", authorization: auth, origin, chunked: true,
+    body: oversized })).status, 413);
   assert.deepEqual(f.replies, []);
   assert.equal((await send(target, url, action, { method: "POST", authorization: auth, origin, body: decision })).status, 200);
   assert.equal((await send(target, url, action, { method: "POST", authorization: auth, origin, body: decision })).status, 409);
