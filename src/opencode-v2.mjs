@@ -36,7 +36,20 @@ export function createV2Adapter(options) {
     return { models };
   }
 
+  function finishFirstResponse(observer) {
+    if (observer.firstResponseWaiter && observer.initialInteractionsOnly) {
+      observer.interactionRevision++;
+      for (const entry of observer.interactions.values()) {
+        entry.external = true;
+        entry.settled.resolve();
+      }
+      observer.interactions.clear();
+    }
+    observer.firstResponseWaiter = undefined;
+  }
+
   function settleWaiters(observer, value, error) {
+    finishFirstResponse(observer);
     for (const waiter of observer.waiters) {
       if (error) waiter.reject(error);
       else waiter.resolve(value);
@@ -44,7 +57,7 @@ export function createV2Adapter(options) {
   }
 
   async function report(observer, error) {
-    await observer.onError?.(error, observer.controller.signal);
+    if (!observer.firstResponseWaiter) await observer.onError?.(error, observer.controller.signal);
     settleWaiters(observer, undefined, error);
   }
 
@@ -88,7 +101,8 @@ export function createV2Adapter(options) {
     const signal = observer.controller.signal;
     const revision = observer.interactionRevision;
     const key = `${kind}:${request.sessionID}:${request.id}`;
-    if (!observer.onInteraction || observer.interactions.has(key) || !await belongs(observer, request.sessionID)) return;
+    if (!observer.onInteraction || (observer.initialInteractionsOnly && !observer.firstResponseWaiter)
+      || observer.interactions.has(key) || !await belongs(observer, request.sessionID)) return;
     if (observer.interactions.has(key) || signal.aborted || revision !== observer.interactionRevision) return;
     let tool;
     if (kind === "permission" && request.source?.type === "tool") {
@@ -102,14 +116,21 @@ export function createV2Adapter(options) {
     const normalized = tool ? { ...request, tool } : request;
     const entry = { kind, request, settled: Promise.withResolvers() };
     observer.interactions.set(key, entry);
-    const submitDecision = async (decision) => {
+    const submitDecision = async (decision, authorize) => {
       if (entry.accepted) return;
       if (entry.external) throw new Error("OpenCode request is already settled.");
       signal.throwIfAborted();
+      const onResponse = observer.firstResponseWaiter || observer.initialInteractionsOnly ? undefined : observer.onResponse;
+      const routineWaiter = observer.initialInteractionsOnly && observer.firstResponseWaiter;
       entry.submitting = true;
       const native = { sessionID: request.sessionID, ...(kind === "form" ? { formID: request.id } : { requestID: request.id }) };
       try {
-        if (!await pending(observer, entry)) { settle(entry); throw new Error("OpenCode request is already settled."); }
+        const stillPending = await pending(observer, entry);
+        if (entry.external) return false;
+        if (!stillPending) { settle(entry); throw new Error("OpenCode request is already settled."); }
+        if (authorize && !await authorize()) return false;
+        if (entry.external) return false;
+        signal.throwIfAborted();
         try {
           if (kind === "permission") {
             const value = ["reject", "stop"].includes(decision?.type) ? "reject" : decision?.type === "reply" ? decision.reply : null;
@@ -129,17 +150,27 @@ export function createV2Adapter(options) {
             else throw error;
           } else throw error;
         }
+        if (entry.external) return false;
         entry.accepted = true;
         // Native rejection/cancellation need not produce an idle event.
-        if (decision.type === "stop") {
-          try { await client.session.interrupt({ sessionID: request.sessionID, resume: false }, { signal }); }
-          finally { settleWaiters(observer, ""); }
-        } else if (decision.type === "reject" || decision.reply === "reject") settleWaiters(observer, "Stopped after a request was rejected.");
+        if (decision.type === "stop" || decision.type === "reject" || decision.reply === "reject") {
+          const text = decision.type === "stop" ? ""
+            : kind === "permission" ? "Stopped after a permission was rejected." : "Stopped after a request was rejected.";
+          if (decision.type === "stop") {
+            try { await client.session.interrupt({ sessionID: request.sessionID, resume: false }, { signal }); }
+            finally {
+              if (!routineWaiter || observer.firstResponseWaiter === routineWaiter) settleWaiters(observer, text);
+            }
+          } else settleWaiters(observer, text);
+          if (onResponse) queueResponse(observer, () => {
+            if (observer.onResponse === onResponse) return onResponse(text, undefined, signal);
+          });
+        }
       } finally { entry.submitting = false; }
     };
-    const submit = (decision) => {
+    const submit = (decision, authorize) => {
       if (entry.submitting) return Promise.reject(new Error("OpenCode response is already being submitted."));
-      const submission = submitDecision(decision);
+      const submission = submitDecision(decision, authorize);
       observer.handlers.add(submission);
       void submission.then(() => observer.handlers.delete(submission), () => observer.handlers.delete(submission));
       return submission;
@@ -307,7 +338,8 @@ export function createV2Adapter(options) {
     const text = message.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n").trim();
     // A failed Slack post may have sent earlier chunks; never replay the whole response.
     observer.delivered.add(message.id);
-    if (text) {
+    // Dispatch uses the first result to open its Slack thread; only later responses go to the follower.
+    if (text && !observer.firstResponseWaiter) {
       await observer.onResponse?.(text, message.id, observer.controller.signal);
     }
     settleWaiters(observer, text);
@@ -336,8 +368,12 @@ export function createV2Adapter(options) {
         await observer.initialized.promise;
       })();
     }
-    if (waiter) observer.waiters.add(waiter);
+    if (waiter) {
+      observer.waiters.add(waiter);
+      if (input.waitForFirstResponse) observer.firstResponseWaiter = waiter;
+    }
     observer.persistent ||= persistent;
+    if (input.onInteraction !== undefined) observer.initialInteractionsOnly = input.initialInteractionsOnly;
     for (const key of ["onResponse", "onError", "onInteraction", "onPermissionReplied", "onPermissionsReconciled"]) if (input[key] !== undefined) observer[key] = input[key];
     try {
       await observer.registration;
@@ -389,7 +425,7 @@ export function createV2Adapter(options) {
       const signal = input.controller.signal;
       signal.throwIfAborted();
       controllers.add(input.controller);
-      const waiter = input.onResponse ? null : Promise.withResolvers();
+      const waiter = input.onResponse && !input.waitForFirstResponse ? null : Promise.withResolvers();
       if (waiter) void waiter.promise.catch(() => undefined);
       const cancelled = Promise.withResolvers();
       void cancelled.promise.catch(() => undefined);
@@ -402,7 +438,10 @@ export function createV2Adapter(options) {
       };
       signal.addEventListener("abort", abort, { once: true });
       try {
-        observer = await Promise.race([follow(input, Boolean(input.onResponse), waiter), cancelled.promise]);
+        const attachment = follow(input, Boolean(input.onResponse), waiter);
+        const attaching = observers.get(input.sessionId);
+        if (waiter && attaching?.waiters.has(waiter)) observer = attaching;
+        observer = await Promise.race([attachment, cancelled.promise]);
         signal.throwIfAborted();
         const selected = input.model ?? (input.defaultEligible ? input.defaultModel : null);
         if (selected) await client.session.switchModel({ sessionID: input.sessionId, model: { providerID: selected.providerID, id: selected.modelID ?? selected.id, variant: selected.variant ?? "default" } }, { signal });
@@ -426,7 +465,7 @@ export function createV2Adapter(options) {
           // This typed prompt rejection precedes admission; transport-uncertain requests are never replayed.
           await client.session.prompt(prompt, { signal });
         }
-        if (input.onResponse) return { pending: true };
+        if (!waiter) return { pending: true };
         return await waiter.promise;
       } catch (error) {
         if (signal.aborted) throw signal.reason;
@@ -435,6 +474,7 @@ export function createV2Adapter(options) {
         controllers.delete(input.controller);
         signal.removeEventListener("abort", abort);
         if (waiter) observer?.waiters.delete(waiter);
+        if (observer?.firstResponseWaiter === waiter && waiter) finishFirstResponse(observer);
         if (observer && !observer.persistent && !observer.waiters.size) detach(observer);
       }
     },
@@ -446,6 +486,12 @@ export function createV2Adapter(options) {
       controllers.add(controller);
       try { await client.session.interrupt({ sessionID: sessionId, resume: false }, { signal: controller.signal }); }
       finally { controllers.delete(controller); }
+    },
+    async retireRoutineObserver(sessionId) {
+      const observer = observers.get(sessionId);
+      if (!observer?.initialInteractionsOnly || observer.firstResponseWaiter) return;
+      detach(observer);
+      await Promise.allSettled([observer.task, observer.interactionTask, observer.registration, observer.contextUpdate, observer.reconciliation, ...observer.handlers]);
     },
     stopAll(reason = new Error("OpenCode bridge stopped.")) {
       stopped = reason;

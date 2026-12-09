@@ -7,14 +7,25 @@ import test from "node:test";
 import { createSlackAdapter } from "@chat-adapter/slack";
 import { SocketModeClient } from "@slack/socket-mode";
 import { createMemoryState } from "@chat-adapter/state-memory";
-import { Chat } from "chat";
+import { Card, CardText, Chat } from "chat";
 import { checkSlackAppToken, checkSlackToken, createConversationRunner, createPendingInteractions, createPipaSlackAdapter, initializePipa, postResult, slackDestinationId, startPipa as startPipaRuntime } from "../src/app.mjs";
 import { PipaRestartingError, PipaStoppedError, startSocketOpenCodeServer } from "../src/opencode.mjs";
 import { createRuntimeFixture } from "./helpers/runtime-fixture.mjs";
 import { createRoutineScheduler, normalizeRoutine } from "../src/routines.mjs";
-import { createManifest, createSessionStore, pipaPaths, writePrivateJson } from "../src/state.mjs";
+import { acquireInstanceLock, createManifest, createSessionStore, pipaPaths, writePrivateJson } from "../src/state.mjs";
+import { dispatchBatch, readDispatchFile, startDispatchEndpoint } from "../src/dispatch.mjs";
 
-const startPipa = (options) => startPipaRuntime({ routinesEnabled: false, ...(options.config && !options.paths ? { loadCurrentConfig: async () => options.config } : {}), ...options });
+const temporaryHomes = [];
+test.after(async () => {
+  await Promise.all(temporaryHomes.map(home => rm(home, { recursive: true, force: true })));
+});
+async function startPipa(options) {
+  if (options.paths) return startPipaRuntime({ routinesEnabled: false, ...options });
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-app-test-"));
+  temporaryHomes.push(home);
+  return startPipaRuntime({ routinesEnabled: false, loadCurrentConfig: async () => options.config,
+    ...options, paths: pipaPaths(home) });
+}
 const slackBotScopes = ["commands", "files:read", "app_mentions:read", "assistant:write", "channels:history", "channels:read", "chat:write", "groups:history", "groups:read", "reactions:write", "users:read", "files:write"];
 
 function slackForm(t, fields, submit = async () => {}, context = {}, interaction = {}) {
@@ -81,6 +92,29 @@ test("native string forms allow multiline answers in Slack", async t => {
   assert.equal(modal.children[0].multiline, true);
   await f.controls.onCustomAnswer({ privateMetadata: modal.privateMetadata, relatedThread: f.thread, user: { userId: "U1" }, values: { answer: "first\nsecond" } });
   assert.deepEqual((await f.result).answer, { body: "first\nsecond" });
+});
+
+test("dispatch form stays editable when authorization is revoked during native submission", async (t) => {
+  let allowed = ["U1"];
+  const f = slackForm(t, [{ key: "body", type: "string", required: true }], undefined, {
+    reauthorizeSubmission: true, loadAllowedUserIds: async () => allowed,
+  }, {
+    async submit(value, authorize) {
+      if (value.answer.body === "Old answer") allowed = ["U2"];
+      if (!await authorize()) return false;
+      f.decisions.push(value);
+    },
+  });
+  await waitFor(f.card);
+  const original = f.card();
+  await f.text("Old answer");
+  assert.equal(f.card(), original);
+  assert.deepEqual(f.decisions, []);
+  let modal;
+  await f.click("custom", { user: { userId: "U2" }, openModal: async value => { modal = value; } });
+  assert.ok(modal, "an authorized responder can still use the original card");
+  await f.controls.onCustomAnswer({ privateMetadata: modal.privateMetadata, relatedThread: f.thread, user: { userId: "U2" }, values: { answer: "New answer" } });
+  assert.deepEqual((await f.result).answer, { body: "New answer" });
 });
 
 test("failed form-detail uploads can be retried from the same Slack card", async t => {
@@ -363,7 +397,7 @@ for (const sessionId of [null, "ses_existing"]) test(`Slack requests preserve th
   assert.equal(input.prompt, "summarize current\n\nFull links:\nhttps://example.com/current");
   assert.deepEqual(input.contextEnvironment, {
     PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1",
-    PIPA_CURRENT_SLACK_THREAD_TS: "1.000001", PIPA_REQUESTER_SLACK_USER_ID: "U1",
+    PIPA_CURRENT_SLACK_THREAD_TS: "1.000001", PIPA_CURRENT_SLACK_MESSAGE_TS: "4.000001", PIPA_REQUESTER_SLACK_USER_ID: "U1",
   });
   assert.deepEqual(input.attachments, [attachment]);
   assert.equal(input.sessionId, sessionId);
@@ -374,6 +408,7 @@ for (const sessionId of [null, "ses_existing"]) test(`Slack requests preserve th
   assert.equal(reads.length, 0);
   assert.equal(calls[1].prompt, "follow up");
   assert.equal(calls[1].contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS, "1.000001");
+  assert.equal(calls[1].contextEnvironment.PIPA_CURRENT_SLACK_MESSAGE_TS, "5.000001");
 });
 
 async function threadContextApp(t, options = {}) {
@@ -979,15 +1014,28 @@ test("native steering serializes admission without cancelling OpenCode execution
   await runner.drain();
 });
 
-test("init validates dependencies before replacing config", async () => {
-  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-init-"));
-  const paths = pipaPaths(home);
-  const input = { botName: "Local Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home };
-  const valid = { paths, checkOpenCode: async () => "1.0.0", checkSlackAppToken: async () => ({ ok: true }), checkSlackToken: async () => ({ ok: true }) };
+test("init saves only config and validates inputs before replacing it", async (t) => {
+  const runtime = await createRuntimeFixture();
+  t.after(() => runtime.teardown());
+  const paths = pipaPaths(runtime.home);
+  const legacyManifest = path.join(paths.directory, "slack-manifest.json");
+  const legacyContents = '{ "custom": true }\n';
+  const input = { botName: "Local Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: runtime.workspace };
+  const valid = { paths, environment: runtime.env, checkOpenCode: async () => "1.0.0", checkSlackAppToken: async () => ({ ok: true }), checkSlackToken: async () => ({ ok: true }) };
   await initializePipa(input, valid);
+  assert.equal(JSON.parse(await readFile(paths.config, "utf8")).botName, "Local Pipa");
+  await assert.rejects(readFile(legacyManifest), { code: "ENOENT" });
+
+  await writeFile(legacyManifest, legacyContents);
+  await initializePipa({ ...input, botName: "Renamed Pipa" }, valid);
   const before = await readFile(paths.config, "utf8");
-  const manifestBefore = await readFile(paths.manifest, "utf8");
-  const file = path.join(home, "not-a-directory");
+  assert.equal(JSON.parse(before).botName, "Renamed Pipa");
+  assert.equal(await readFile(legacyManifest, "utf8"), legacyContents);
+
+  await assert.rejects(initializePipa({ ...input, botName: "Invalid\nName" }, {
+    ...valid, checkOpenCode: async () => assert.fail("Init checked OpenCode before validating the bot name."),
+  }), /Bot name must be 1 to 35 characters on one line/u);
+  const file = path.join(runtime.home, "not-a-directory");
   await writeFile(file, "x");
   const failures = [
     () => initializePipa({ ...input, workingDirectory: file }, valid),
@@ -999,7 +1047,7 @@ test("init validates dependencies before replacing config", async () => {
   for (const fail of failures) {
     await assert.rejects(fail());
     assert.equal(await readFile(paths.config, "utf8"), before);
-    assert.equal(await readFile(paths.manifest, "utf8"), manifestBefore);
+    assert.equal(await readFile(legacyManifest, "utf8"), legacyContents);
   }
   assert.doesNotMatch(before.replace("xapp-test", "").replace("xoxb-test", ""), /xoxb|xapp/u);
 });
@@ -1535,6 +1583,33 @@ test("failed replacement turns do not overwrite the persisted session", async ()
   assert.equal(saved, undefined);
 });
 
+test("a conversation preserves a newer authoritative thread binding", async () => {
+  const sessions = new Map([["A", "ses_original"]]);
+  const started = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const runner = createConversationRunner({
+    sessionStore: {
+      get: key => sessions.get(key),
+      set: async (key, id) => sessions.set(key, id),
+    },
+    async runTurn({ prompt, sessionId, onSession }) {
+      if (prompt === "first") {
+        started.resolve(sessionId);
+        await finished.promise;
+      }
+      await onSession(sessionId);
+      return { text: prompt, sessionId };
+    },
+  });
+  const first = runner.enqueue("A", { prompt: "first" });
+  assert.equal(await started.promise, "ses_original");
+  sessions.set("A", "ses_current");
+  finished.resolve();
+  await first;
+  assert.equal(sessions.get("A"), "ses_current");
+  assert.equal((await runner.enqueue("A", { prompt: "next" })).sessionId, "ses_current");
+});
+
 test("replacement during session persistence suppresses stale delivery", async () => {
   let finishSave;
   let saveStarted;
@@ -1789,6 +1864,7 @@ test("Slack composition subscribes mentions, restores sessions, and ignores unsu
     PIPA_MESSAGE_CHANNEL: "slack",
     PIPA_CURRENT_SLACK_CHANNEL_ID: "C2",
     PIPA_CURRENT_SLACK_THREAD_TS: "2.0",
+    PIPA_CURRENT_SLACK_MESSAGE_TS: "",
     PIPA_REQUESTER_SLACK_USER_ID: "U3",
   });
   assert.deepEqual(calls.find(({ prompt }) => prompt === "summarize").attachments, [attachment]);
@@ -2045,19 +2121,27 @@ test("cancels an active Slack turn without posting another shutdown notice", asy
   assert.deepEqual(reactions, ["add:eyes", "remove:eyes"]);
 });
 
-test("restores a restarting thread and continues its session", async () => {
+test("acknowledges the exact restart request before shutdown and resumes the thread", async (t) => {
   const firstHandlers = {};
   const posts = [];
+  const initialReactions = [];
+  const requestTs = "2.000001";
+  const destination = { channelId: "C1", threadTs: "1.0", messageTs: requestTs };
   const sessions = new Map();
   const sessionStore = {
     keys: () => [...sessions.keys()],
     get: (key) => sessions.get(key) ?? null,
     set: async (key, value) => sessions.set(key, value),
   };
-  let rejectTurn;
   const thread = {
     id: "slack:C1:1.0",
-    adapter: { addReaction: async () => undefined, removeReaction: async () => undefined },
+    adapter: {
+      addReaction: async (...args) => initialReactions.push(["add", ...args]),
+      async removeReaction(...args) {
+        initialReactions.push(["remove", ...args]);
+        if (args[1] === requestTs) throw new Error("no_reaction");
+      },
+    },
     channel: { isDM: false, channelVisibility: "private" },
     subscribe: async () => undefined,
     post: async (text) => posts.push(text),
@@ -2073,19 +2157,30 @@ test("restores a restarting thread and continues its session", async () => {
     executor: {
       runTurn: async ({ onSession }) => {
         await onSession("ses_restart");
-        return new Promise((_, reject) => rejectTurn = reject);
+        return { pending: true, sessionId: "ses_restart" };
       },
-      stopAll(reason) { rejectTurn?.(reason); },
+      stopAll() {},
     },
     checkSlackToken: async () => ({ ok: true }),
     sessionStore,
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
+  t.after(() => firstApp.shutdown());
 
-  await firstHandlers.mention(thread, { id: "1", text: "@U1 restart", author: { userId: "U1" }, raw: {} });
-  await waitFor(() => rejectTurn);
+  await firstHandlers.mention(thread, { id: requestTs, text: "@U1 restart", author: { userId: "U1" }, raw: {} });
+  await waitFor(() => sessions.has(thread.id));
+  await firstApp.acknowledgeRestart({ channelId: "C1", threadTs: "1.0" });
+  await firstApp.acknowledgeRestart({ ...destination, messageTs: "1.0" });
+  assert.deepEqual(initialReactions, [["add", thread.id, requestTs, "eyes"]]);
+  await firstApp.acknowledgeRestart(destination);
+  await firstApp.acknowledgeRestart(destination);
   firstApp.stop(new PipaRestartingError());
   await firstApp.shutdown();
+  assert.deepEqual(initialReactions, [
+    ["add", thread.id, requestTs, "eyes"],
+    ["remove", thread.id, requestTs, "eyes"],
+    ["add", thread.id, requestTs, "white_check_mark"],
+  ]);
 
   const replacementHandlers = {};
   const restored = [];
@@ -2094,7 +2189,7 @@ test("restores a restarting thread and continues its session", async () => {
     chat: {
       onNewMention() {},
       onSubscribedMessage(handler) { replacementHandlers.subscribed = handler; },
-      thread: () => ({ ...thread, subscribe: async () => restored.push(thread.id) }),
+      thread: (id) => ({ ...thread, id, subscribe: async () => restored.push(id) }),
       async initialize() {},
       async shutdown() {},
     },
@@ -2109,15 +2204,17 @@ test("restores a restarting thread and continues its session", async () => {
     sessionStore,
     config: { botName: "Chopper", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
   });
+  t.after(() => replacement.shutdown());
+  const reactionsBeforeReady = initialReactions.length;
   await replacement.postRestartReady({ channelId: "C1", threadTs: "1.0" });
-  await assert.rejects(replacement.postRestartReady({ channelId: "C2", threadTs: "1.0" }), /not allowed/u);
+  await assert.rejects(replacement.postRestartReady({ ...destination, channelId: "C2" }), /not allowed/u);
+  assert.equal(initialReactions.length, reactionsBeforeReady);
   await replacementHandlers.subscribed(thread, { id: "2", text: "how are ya feeling", author: { userId: "U1" }, raw: {} });
   await waitFor(() => posts.length === 2);
 
   assert.deepEqual(restored, [thread.id]);
   assert.deepEqual(resumed, ["ses_restart"]);
   assert.deepEqual(posts, ["Chopper restarted and is ready.", { markdown: "Feeling good." }]);
-  await replacement.shutdown();
 });
 
 test("ignores mentions from unauthorized users or channels", async () => {
@@ -2321,6 +2418,389 @@ test("Socket drain stops ingress before accepting a late modal-close envelope", 
   await Promise.all([routing, closing]);
 });
 
+test("Slack posts the native card and Markdown fallback in the authorized thread", async (t) => {
+  const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
+  const posts = [];
+  let rejectBlocks = false;
+  adapter._client.chat.postMessage = async (payload) => {
+    if (rejectBlocks && payload.blocks) throw Object.assign(new Error("invalid_blocks"), { code: "slack_webapi_platform_error", data: { error: "invalid_blocks" } });
+    posts.push(payload);
+    return { ok: true, ts: "9.0" };
+  };
+  adapter._client.users.info = async () => ({ ok: true, user: { id: "U1", name: "tester" } });
+  adapter._client.conversations.info = async () => ({ ok: true, channel: { id: "C1", name: "test" } });
+  adapter._client.assistant.threads.setStatus = async () => ({ ok: true });
+  adapter.addReaction = async () => undefined;
+  adapter.removeReaction = async () => undefined;
+  const chat = new Chat({ adapters: { slack: adapter }, state: createMemoryState(), concurrency: "concurrent", userName: "Pipa", logger: "silent" });
+  const text = "**On track.** The next milestone is Friday.";
+  const card = Card({ title: "Project pulse", children: [CardText("On track.")] });
+  const output = { text, slackCard: card };
+  const prompts = [];
+  const app = await startPipa({ chat,
+    executor: { runTurn: async ({ prompt }) => { prompts.push(prompt); return { ...output, sessionId: "ses_test" }; }, stopAll() {} },
+    checkSlackToken: async () => ({ ok: true }),
+    sessionStore: { keys: () => [], get: () => null, set: async () => undefined },
+    config: { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: "/work", allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] },
+  });
+  t.after(() => app.shutdown());
+  const send = async (ts, user = "U1", channel = "C1") => {
+    const event = { type: "app_mention", channel, user, ts, text: "<@UPIPA> Rich reply: summarize project status" };
+    const message = await adapter.parseSlackMessage(event, adapter.threadIdForMessageEvent(event));
+    const pending = [];
+    chat.processMessage(adapter, message.threadId, message, { waitUntil: promise => pending.push(promise) });
+    await Promise.all(pending);
+  };
+  await send("1.0", "U2");
+  await send("2.0", "U1", "C2");
+  assert.equal(posts.length, 0);
+  await send("3.0");
+  await waitFor(() => posts.length === 1);
+  assert.deepEqual(prompts, ["Rich reply: summarize project status"]);
+  assert.equal(posts[0].channel, "C1");
+  assert.equal(posts[0].thread_ts, "3.0");
+  assert.deepEqual(posts[0].blocks.map(block => block.type), ["header", "section"]);
+  assert.match(posts[0].text, /On track/u);
+
+  rejectBlocks = true;
+  await send("4.0");
+  await waitFor(() => posts.length === 2);
+  assert.equal(posts[1].thread_ts, "4.0");
+  assert.equal(posts[1].markdown_text, text);
+
+  const thread = chat.thread("slack:C1:5.0");
+  const timeout = new Error("Slack post timed out");
+  let attempts = 0;
+  adapter._client.chat.postMessage = async () => { attempts++; throw timeout; };
+  await assert.rejects(postResult(thread, output), error => error === timeout);
+  assert.equal(attempts, 1);
+});
+
+test("Slack dispatch runs independent tasks and uses the result as the continuable thread", async (t) => {
+  const adapter = createPipaSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
+  const posts = [];
+  const uploads = [];
+  const calls = [];
+  const sessions = new Map();
+  const finish = Promise.withResolvers();
+  adapter._client.users.info = async () => ({ ok: true, user: { id: "U1", name: "tester" } });
+  let destinationLookups = 0;
+  adapter._client.conversations.info = async ({ channel }) => {
+    if (channel === "C6") {
+      destinationLookups++;
+      throw new Error("missing_scope");
+    }
+    return { ok: true, channel: { id: channel } };
+  };
+  adapter._client.assistant.threads.setStatus = async () => ({ ok: true });
+  adapter.addReaction = adapter.removeReaction = async () => undefined;
+  adapter.uploadFiles = async (files, channel, threadTs) => {
+    uploads.push({ names: files.map((file) => file.filename), channel, threadTs });
+    return ["FTEST"];
+  };
+  adapter._client.chat.postMessage = async (payload) => {
+    posts.push(payload);
+    if (payload.channel === "C4") throw new Error("not in channel");
+    return { ok: true, ts: `${posts.length + 100}.000001` };
+  };
+  const chat = new Chat({ adapters: { slack: adapter }, state: createMemoryState(), concurrency: "concurrent", userName: "Pipa", logger: "silent" });
+  const app = await startPipa({ chat, checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, value) => { sessions.set(key, value); } },
+    config: { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1", "C2", "C3", "C4", "C6"], allowedSlackUserIds: ["U1"] },
+    executor: { stopAll: () => finish.resolve(), runTurn: async (input) => {
+      calls.push(input);
+      const id = input.sessionId ?? `ses_${input.contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID}`;
+      await input.onSession(id);
+      if (input.prompt === "gamma") await finish.promise;
+      input.signal.throwIfAborted();
+      return { sessionId: id, text: input.prompt,
+        ...(input.prompt === "alpha & beta" ? { files: [{ filename: "alpha.txt", data: Buffer.from("alpha") }] } : {}) };
+    } },
+  });
+  t.after(() => app.shutdown());
+  const send = async (text, extra) => {
+    const event = { type: "app_mention", channel: "C1", user: "U1", ts: "10.000001", text: `<@UPIPA> ${text}`, ...extra };
+    const message = await adapter.parseSlackMessage(event, adapter.threadIdForMessageEvent(event));
+    const pending = [];
+    chat.processMessage(adapter, message.threadId, message, { waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+  };
+  await send("What could I dispatch?", { ts: "9.000001" });
+  await waitFor(() => posts.some((item) => item.thread_ts === "9.000001"));
+  assert.equal(posts.some((item) => !item.thread_ts), false);
+  const command = 'dispatch: ```\n[{"channel":"C2","prompt":"alpha &amp; beta"},{"channel":"C3","prompt":"gamma"},{"channel":"C4","prompt":"unpostable"},{"channel":"C5","prompt":"denied"},{"channel":"C6","prompt":"no metadata scope"}]\n```';
+  const submitted = Promise.all([send(command), send(command)]);
+  await waitFor(() => posts.some((item) => item.channel === "C6" && item.markdown_text === "no metadata scope"));
+  await waitFor(() => posts.some((item) => item.channel === "C2" && item.markdown_text === "alpha & beta"));
+  assert.equal(posts.some((item) => item.channel === "C3"), false);
+  finish.resolve();
+  await submitted;
+  await waitFor(() => posts.some((item) => item.thread_ts === "10.000001"));
+  const threadTs = [...sessions.keys()].find((key) => key.startsWith("slack:C3:"))?.split(":").at(-1);
+  assert.ok(threadTs);
+  await send("continue gamma", { channel: "C3", thread_ts: threadTs, ts: "200.000001" });
+  const receipt = posts.find((item) => item.thread_ts === "10.000001").text;
+  assert.match(receipt, /archives\/C2\/p\d+\|Task 1>: succeeded/u);
+  assert.match(receipt, /archives\/C3\/p\d+\|Task 2>: succeeded/u);
+  assert.match(receipt, /Task 3:.*delivery.*Task 4:.*allowed.*Task 5>: succeeded/su);
+  assert.deepEqual(calls.slice(1, 5).map((input) => input.prompt).sort(), ["alpha & beta", "gamma", "no metadata scope", "unpostable"]);
+  assert.deepEqual(posts.filter((item) => !item.thread_ts).map((item) => item.channel).sort(), ["C2", "C3", "C4", "C6"]);
+  assert.equal(destinationLookups, 0);
+  await waitFor(() => posts.some((item) => item.channel === "C3" && item.markdown_text?.includes("continue gamma")));
+  const alphaResult = [...sessions.keys()].find((key) => key.startsWith("slack:C2:"));
+  assert.deepEqual(uploads, [{ names: ["alpha.txt"], channel: "C2", threadTs: alphaResult.split(":").at(-1) }]);
+  assert.equal(calls.at(-1).sessionId, "ses_C3");
+});
+
+test("dispatch moves unsent controls to the bound root before files finish and keeps posted controls usable", async (t) => {
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  const uploading = Promise.withResolvers();
+  const uploaded = Promise.withResolvers();
+  const cards = [], posts = [], updated = [], decisions = [];
+  let action, aborted = 0, policyReads = 0;
+  const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] };
+  const signal = new AbortController();
+  const app = await startPipa({
+    config,
+    loadCurrentConfig: async () => { policyReads++; return config; },
+    chat: {
+      onNewMention() {}, onSubscribedMessage() {}, onAction(handler) { action = handler; },
+      async initialize() {}, async shutdown() {},
+      thread(id) {
+        const thread = slackInteractionThread({ id, posted: cards, updated });
+        thread.post = async (value) => {
+          posts.push([id, value]);
+          if (value.files) { uploading.resolve(); await uploaded.promise; }
+          return { id: "101.000001" };
+        };
+        return thread;
+      },
+    },
+    checkSlackToken: async () => ({}),
+    sessionStore: { keys: () => [], get: () => "ses_dispatch", set: async () => {} },
+    executor: {
+      capabilities: { backgroundResponses: true },
+      stopAll() { signal.abort(); },
+      abortTurn() { aborted++; },
+      async runTurn(input) { await input.onSession("ses_dispatch"); started.resolve(input); return result.promise; },
+    },
+  });
+  t.after(async () => { result.resolve({ sessionId: "ses_dispatch", text: "finished" }); uploaded.resolve(); await app.shutdown(); });
+  const done = app.dispatch([{ channel: "C1", prompt: "dispatch" }]);
+  const input = await started.promise;
+  function permission(id) {
+    return input.onInteraction({
+      type: "permission", sessionId: "ses_dispatch", request: { id, action: "read" }, signal: signal.signal,
+      async submit(value, authorize) { if (authorize && !await authorize()) return false; decisions.push([id, value.reply]); },
+    });
+  }
+  const first = permission("first");
+  await waitFor(() => cards.length === 1);
+  const queued = permission("queued");
+  void queued.catch(() => {});
+  result.resolve({ sessionId: "ses_dispatch", text: "finished", files: [{ filename: "report.txt", data: Buffer.from("report") }] });
+  await uploading.promise;
+  const answer = (card, threadId, userId = "U1") => {
+    const allow = slackAction(card, "pipa_permission_once_");
+    return action({ actionId: allow.action_id, value: allow.value, threadId, user: { userId } });
+  };
+  assert.equal(cards[0].thread_ts, undefined);
+  const root = "slack:C1:101.000001";
+  const bound = permission("bound");
+  void bound.catch(() => {});
+  await waitFor(() => cards.length === 2);
+  assert.equal(cards[1].thread_ts, "101.000001");
+  await answer(cards[0], "slack:C1:1.0");
+  await first;
+  await new Promise(setImmediate);
+  assert.equal(cards.length, 2, "the migrating card must wait for the existing bound card");
+  await answer(cards[1], root);
+  await bound;
+  await waitFor(() => cards.length === 3);
+  assert.equal(cards[2].thread_ts, "101.000001");
+  await answer(cards[2], "slack:C1:3.0");
+  await answer(cards[2], root, "U2");
+  await input.onResponse({ text: "later" }, signal.signal);
+  await input.onError(new Error("native failure"), signal.signal);
+  assert.deepEqual(posts.slice(-2), [[root, { markdown: "later" }], [root, { markdown: "Pipa failed: native failure" }]]);
+  config.allowedSlackChannelIds = ["C2"];
+  await answer(cards[2], root);
+  await input.onResponse({ text: "withdrawn" }, signal.signal);
+  assert.equal(posts.length, 4);
+  assert.equal(aborted, 0);
+  assert.equal(updated.length, 2);
+  assert.deepEqual(decisions, [["first", "once"], ["bound", "once"]]);
+  config.allowedSlackChannelIds = ["C1"];
+  await answer(cards[2], root);
+  await queued;
+  uploaded.resolve();
+  assert.equal((await done)[0].status, "succeeded");
+  assert.deepEqual(decisions, [["first", "once"], ["bound", "once"], ["queued", "once"]]);
+  const snapshot = permission("snapshot");
+  await waitFor(() => cards.length === 4);
+  const before = policyReads;
+  await answer(cards[3], root);
+  await snapshot;
+  assert.equal(policyReads - before, 3, "the action, native submission and acknowledgement each use one authorization read");
+});
+
+test("dispatch moves unsent forms and their details after a held upload", async (t) => {
+  const started = Promise.withResolvers(), result = Promise.withResolvers(), release = Promise.withResolvers();
+  let uploading = false;
+  const cards = [], uploads = [];
+  const controller = new AbortController();
+  const app = await startPipa({
+    config: { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: ["C1"] },
+    chat: {
+      onNewMention() {}, onSubscribedMessage() {}, async initialize() {}, async shutdown() {},
+      thread(id) {
+        const thread = slackInteractionThread({ id, posted: cards });
+        thread.post = async (value) => {
+          if (value.files) {
+            uploads.push(id);
+            if (id === "slack:C1:") { uploading = true; await release.promise; }
+          }
+          return { id: "101.000001" };
+        };
+        return thread;
+      },
+    },
+    checkSlackToken: async () => ({}),
+    sessionStore: { keys: () => [], get: () => null, set: async () => {} },
+    executor: {
+      capabilities: { backgroundResponses: true },
+      stopAll() { controller.abort(); },
+      async runTurn(input) { await input.onSession("ses_dispatch"); started.resolve(input); return result.promise; },
+    },
+  });
+  t.after(async () => { result.resolve({ sessionId: "ses_dispatch", text: "finished" }); release.resolve(); await app.shutdown(); });
+  const done = app.dispatch([{ channel: "C1", prompt: "dispatch" }]);
+  const input = await started.promise;
+  const form = input.onInteraction({
+    type: "form", sessionId: "ses_dispatch", signal: controller.signal, submit: async () => {},
+    request: { id: "form", title: "Details", fields: [{ key: "link", type: "external", url: `https://example.com/?state=${"x".repeat(3100)}` }] },
+  });
+  void form.catch(() => {});
+  await waitFor(() => uploading);
+  result.resolve({ sessionId: "ses_dispatch", text: "finished" });
+  assert.equal((await done)[0].status, "succeeded");
+  release.resolve();
+  await waitFor(() => cards.length === 1);
+  assert.deepEqual(uploads, ["slack:C1:", "slack:C1:101.000001"]);
+  assert.equal(cards[0].thread_ts, "101.000001");
+});
+
+test("local dispatch uses the routine destination policy and reports delivery failure without rerunning", async (t) => {
+  const posts = [];
+  const calls = [];
+  const sessions = new Map();
+  const waiting = Promise.withResolvers();
+  const longResult = `${"a".repeat(3400)}\n${"b".repeat(3400)}`;
+  const config = { botName: "Pipa", workingDirectory: "/work", allowedSlackChannelIds: [] };
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "pipa-dispatch-"));
+  const paths = pipaPaths(cwd);
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const app = await startPipa({
+    chat: { onNewMention() {}, onSubscribedMessage() {},
+      thread: (id) => ({ subscribe: async () => {}, post: async (value) => {
+        if (id === "slack:C2:") throw new Error("Slack disconnected");
+        posts.push([id, value]);
+        if (value.markdown?.startsWith("b".repeat(100))) throw new Error("Second Slack post failed");
+        return { id: "101.000001" };
+      } }),
+      initialize: async () => {}, shutdown: async () => {} },
+    checkSlackToken: async () => ({}),
+    config,
+    paths,
+    loadCurrentConfig: async () => config,
+    sessionStore: { keys: () => [], get: (key) => sessions.get(key), set: async (key, id) => { sessions.set(key, id); } },
+    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, runTurn: async (input) => {
+      calls.push(input);
+      const sessionId = `ses_${input.prompt}`;
+      await input.onSession(sessionId);
+      if (input.prompt === "revoked") config.allowedSlackChannelIds = ["C3"];
+      if (input.prompt === "long") return { sessionId, text: longResult };
+      if (input.prompt === "failed") throw new Error("Provider quota exhausted for xoxb-private");
+      if (input.prompt === "waiting") {
+        waiting.resolve();
+        await new Promise((resolve) => input.signal.addEventListener("abort", resolve, { once: true }));
+        input.signal.throwIfAborted();
+      }
+      return { sessionId, text: input.prompt === "empty" ? "" : input.prompt };
+    } },
+  });
+  t.after(() => app.shutdown());
+  const releaseLock = await acquireInstanceLock(paths.lock);
+  const stopEndpoint = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, paths);
+  let endpointStopped;
+  t.after(async () => { await (endpointStopped ?? stopEndpoint()); await releaseLock(); });
+  const { port } = JSON.parse(await readFile(path.join(paths.directory, "dispatch.json"), "utf8"));
+  const unauthorized = await fetch(`http://127.0.0.1:${port}`, {
+    method: "POST", headers: { connection: "close" }, body: '[{"channel":"C3","prompt":"outside"}]',
+  });
+  assert.equal(unauthorized.status, 404);
+  const outcomes = await dispatchBatch(JSON.stringify([
+    { channel: "C2", prompt: "undelivered" },
+    { channel: "C3", prompt: "delivered", threadTs: "100.000001", workingDirectory: cwd },
+  ]), paths);
+  assert.deepEqual(outcomes.map(({ status, errorCode }) => [status, errorCode]), [["failed", "delivery_failed"], ["succeeded", undefined]]);
+  assert.deepEqual(calls.map(({ prompt }) => prompt).sort(), ["delivered", "undelivered"]);
+  assert.deepEqual(calls.map(({ workingDirectory }) => workingDirectory), [config.workingDirectory, config.workingDirectory]);
+  assert.deepEqual(posts, [["slack:C3:", { markdown: "delivered" }]]);
+  assert.equal(sessions.get("slack:C3:101.000001"), "ses_delivered");
+  assert.equal(sessions.has("slack:C3:100.000001"), false, "a supplied thread ID never redirects dispatch");
+  const [revoked] = await app.dispatch([{ channel: "C2", prompt: "revoked" }]);
+  assert.equal(revoked.errorCode, "destination_denied");
+  assert.equal(revoked.sessionId, "ses_revoked");
+  const [denied] = await app.dispatch([{ channel: "C2", prompt: "denied" }]);
+  assert.equal(denied.errorCode, "destination_denied");
+  assert.deepEqual(calls.slice(2).map(({ prompt }) => prompt), ["revoked"]);
+
+  const [empty] = await app.dispatch([{ channel: "C3", prompt: "empty" }]);
+  assert.equal(empty.errorCode, "no_result");
+  assert.equal(posts.length, 1);
+  assert.deepEqual(calls.slice(3).map(({ prompt }) => prompt), ["empty"]);
+  const delivered = calls.find(({ prompt }) => prompt === "delivered");
+  assert.equal(delivered.waitForFirstResponse, true);
+  await delivered.onResponse({ text: "Later update", sessionId: "ses_delivered" }, new AbortController().signal);
+  assert.deepEqual(posts.pop(), ["slack:C3:101.000001", { markdown: "Later update" }]);
+  await delivered.onError(new Error("Later OpenCode failure"), new AbortController().signal);
+  assert.deepEqual(posts.pop(), ["slack:C3:101.000001", { markdown: "Pipa failed: Later OpenCode failure" }]);
+
+  const [partial] = await app.dispatch([{ channel: "C3", prompt: "long" }]);
+  assert.equal(partial.errorCode, "delivery_failed");
+  assert.match(partial.threadUrl, /\/C3\/p101000001$/u);
+  assert.deepEqual(posts.slice(1), [
+    ["slack:C3:", { markdown: "a".repeat(3400) }],
+    ["slack:C3:101.000001", { markdown: "b".repeat(3400) }],
+  ]);
+  assert.equal(sessions.get("slack:C3:101.000001"), "ses_long");
+  const [failed] = await app.dispatch([{ channel: "C3", prompt: "failed" }]);
+  assert.equal(failed.errorSummary, "Provider quota exhausted for [redacted]");
+  for (const prompt of ["undelivered", "failed"]) {
+    const call = calls.find((entry) => entry.prompt === prompt);
+    const observerSignal = new AbortController().signal;
+    assert.deepEqual(await call.onInteraction({ signal: observerSignal }), { type: "cancelled" });
+    await call.onError(new Error("no bound root"), observerSignal);
+  }
+  assert.equal(posts.length, 3, "unbound tasks must not deliver their later responses or controls");
+
+  const file = path.join(cwd, "batch.json");
+  await writeFile(file, Buffer.alloc(1024 * 1024));
+  assert.equal((await readDispatchFile(file)).length, 1024 * 1024);
+  await writeFile(file, Buffer.alloc(1024 * 1024 + 1));
+  await assert.rejects(readDispatchFile(file), /exceeds 1 MiB/u);
+
+  const pending = dispatchBatch('[{"channel":"C3","prompt":"waiting"},{"channel":"C3","prompt":"quick"}]', paths);
+  await waiting.promise;
+  await waitFor(() => sessions.get("slack:C3:101.000001") === "ses_quick");
+  app.stop();
+  endpointStopped = stopEndpoint();
+  assert.deepEqual((await pending).map(({ status, errorCode }) => errorCode ?? status), ["aborted", "succeeded"]);
+  await endpointStopped;
+});
+
 test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies to Pipa", async (t) => {
   const adapter = createSlackAdapter({ signingSecret: "test", botToken: "xoxb-test", botUserId: "UPIPA", userName: "Pipa" });
   const posts = [];
@@ -2379,7 +2859,7 @@ test("Slack SDK routes allowlisted webhook mentions and subscribed bot replies t
   assert.deepEqual(warnings, []);
 });
 
-test("routine scheduler uses an exact destination and binds replies to its fresh session", async () => {
+for (const [backgroundResponses, threadTs] of [[false, null], [true, null], [true, "321.000001"]]) test(`routine scheduler uses an exact destination and binds replies to its fresh session (${backgroundResponses ? "v2" : "v1"}, ${threadTs ? "thread" : "channel"})`, async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-app-"));
   const paths = pipaPaths(home);
   let now = "2026-08-29T12:00:00.000Z";
@@ -2394,7 +2874,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
     prompt: "  exact $(prompt)\n",
     schedule: { type: "once", at: "2026-08-29T13:00:00Z" },
     timezone: "UTC",
-    destination: { channelId: "C123", threadTs: null },
+    destination: { channelId: "C123", threadTs },
   }, now);
   await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
   let intervalTick;
@@ -2405,6 +2885,8 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
   const subscriptions = [];
   const posts = [];
   const calls = [];
+  const retired = [];
+  const files = [{ filename: "report.txt", data: Buffer.from("report") }];
   const chat = {
     onNewMention() {},
     onSubscribedMessage(handler) { handlers.subscribed = handler; },
@@ -2416,6 +2898,7 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
         subscribe: async () => subscriptions.push(id),
         post: async (payload) => {
           posts.push({ id, payload });
+          if (payload.markdown === "a".repeat(3400)) await writePrivateJson(paths.config, { ...config, allowedSlackChannelIds: ["C999"] });
           return { id: id === "slack:C123:" ? "456.789" : "reply" };
         },
       };
@@ -2436,10 +2919,12 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
     },
     chat,
     executor: {
+      capabilities: { backgroundResponses },
+      async retireRoutineObserver(id) { retired.push(id); },
       async runTurn(input) {
         calls.push(input);
         input.onSession("ses_routine");
-        return { text: calls.length === 1 ? "finished" : "continued", sessionId: "ses_routine" };
+        return { ...(calls.length === 1 ? { text: "finished", files } : { text: "continued" }), sessionId: "ses_routine" };
       },
       async abortTurn() {},
       stopAll() {},
@@ -2452,8 +2937,14 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
     },
   });
   const replacementWorkspace = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-reconfigured-"));
+  t.after(async () => {
+    await app.shutdown();
+    await Promise.all([home, replacementWorkspace].map((dir) => rm(dir, { recursive: true, force: true })));
+  });
   const modelB = { providerID: "fireworks-ai", modelID: "model-b" };
-  await writePrivateJson(paths.config, { ...config, workingDirectory: replacementWorkspace, defaultModel: modelB });
+  const changedConfig = { ...config, workingDirectory: replacementWorkspace, defaultModel: modelB };
+  await writePrivateJson(paths.config, changedConfig);
+  if (threadTs) sessions.set(`slack:C123:${threadTs}`, "ses_previous");
   now = "2026-08-29T13:00:00.000Z";
   intervalTick();
   await scheduler.drain();
@@ -2465,11 +2956,41 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
   assert.deepEqual(calls[0].model, { providerID: "openai", modelID: "model-a" });
   assert.equal(calls[0].workingDirectory, home);
   assert.equal(calls[0].contextEnvironment.PIPA_CURRENT_SLACK_CHANNEL_ID, "C123");
-  assert.equal(calls[0].contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS, "");
-  const conversationKey = "slack:C123:456.789";
+  assert.equal(calls[0].contextEnvironment.PIPA_CURRENT_SLACK_THREAD_TS, threadTs ?? "");
+  const conversationKey = `slack:C123:${threadTs ?? "456.789"}`;
   assert.equal(sessions.get(conversationKey), "ses_routine");
   assert.deepEqual(subscriptions, [conversationKey]);
-  assert.ok((await readFile(paths.routines, "utf8")).includes('"completed"'));
+  assert.deepEqual(retired, threadTs ? ["ses_previous"] : []);
+  const completed = await readFile(paths.routines, "utf8");
+  assert.equal(JSON.parse(completed).routines[0].status, "completed");
+  const expected = [{ id: `slack:C123:${threadTs ?? ""}`, payload: { markdown: "finished", files } }];
+  if (backgroundResponses) {
+    assert.equal(calls[0].waitForFirstResponse, true);
+    assert.equal(calls[0].onError, undefined);
+    const observerSignal = new AbortController().signal;
+    await calls[0].onResponse({ text: "Native later result" }, observerSignal);
+    expected.push({ id: conversationKey, payload: { markdown: "Native later result" } });
+    assert.deepEqual(posts, expected);
+    assert.equal(await readFile(paths.routines, "utf8"), completed);
+    await calls[0].onResponse({ text: `${"a".repeat(3400)}\n${"b".repeat(3400)}` }, observerSignal);
+    expected.push({ id: conversationKey, payload: { markdown: "a".repeat(3400) } });
+    await calls[0].onResponse({ text: "Denied destination" }, observerSignal);
+    await writePrivateJson(paths.config, changedConfig);
+    const inactive = JSON.parse(completed);
+    inactive.routines[0].status = "inactive";
+    await writePrivateJson(paths.routines, inactive);
+    await calls[0].onResponse({ text: "Deactivated routine" }, observerSignal);
+    await writePrivateJson(paths.routines, { version: 1, routines: [] });
+    await calls[0].onResponse({ text: "Deleted routine" }, observerSignal);
+    await writeFile(paths.routines, completed);
+    if (threadTs) {
+      sessions.set(conversationKey, "ses_newer");
+      await calls[0].onResponse({ text: "No longer this session's thread" }, observerSignal);
+      sessions.set(conversationKey, "ses_routine");
+    }
+    assert.deepEqual(posts, expected);
+    assert.equal(calls.length, 1);
+  } else assert.equal(calls[0].onResponse, undefined);
 
   const replyThread = chat.thread(conversationKey);
   await handlers.subscribed(replyThread, {
@@ -2480,11 +3001,71 @@ test("routine scheduler uses an exact destination and binds replies to its fresh
   assert.equal(calls[1].sessionId, "ses_routine");
   assert.deepEqual(calls[1].defaultModel, modelB);
   assert.equal(Object.hasOwn(calls[1], "model"), false, "routine replies retain their session model rather than forcing the new default");
-  assert.deepEqual(posts, [
-    { id: "slack:C123:", payload: { markdown: "finished" } },
-    { id: conversationKey, payload: { markdown: "continued" } },
-  ]);
-  await app.shutdown();
+  assert.deepEqual(posts, [...expected, { id: conversationKey, payload: { markdown: "continued" } }]);
+});
+
+for (const early of [false, true]) test(early ? "a routine still aborts on a valid early control denial" : "a completed routine ignores stale controls even while card deletion is held", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-card-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home, allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] };
+  const routine = normalizeRoutine({ id: "scheduled", prompt: "work", schedule: { type: "once", at: "2026-08-29T13:00:00Z" }, timezone: "UTC", destination: { channelId: "C1", threadTs: "1.0" } }, "2026-08-29T12:00:00Z");
+  await writePrivateJson(paths.config, config);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const result = Promise.withResolvers(), started = Promise.withResolvers(), settled = Promise.withResolvers(), release = Promise.withResolvers();
+  const cards = [], posts = [];
+  const thread = slackInteractionThread({ posted: cards });
+  let execute, action, modalSubmit, deleting = false, aborted = 0;
+  thread.adapter.webClient.chat.delete = async () => { deleting = true; await release.promise; };
+  thread.post = async (value) => { posts.push(value); return { id: "2.0" }; };
+  const app = await startPipa({
+    paths, config, routinesEnabled: true,
+    createRoutineScheduler(options) { execute = options.execute; return { start() {}, stop() {}, async drain() {} }; },
+    chat: { onNewMention() {}, onSubscribedMessage() {}, onAction(handler) { action = handler; }, onModalSubmit(_, handler) { modalSubmit = handler; }, thread: () => thread, async initialize() {}, async shutdown() {} },
+    checkSlackToken: async () => ({}),
+    sessionStore: { keys: () => [], get: () => "ses_routine", set: async () => {} },
+    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, async runTurn(input) { input.onSession("ses_routine"); started.resolve(input); return result.promise; } },
+  });
+  t.after(async () => { settled.resolve(); release.resolve(); result.resolve({ sessionId: "ses_routine", text: "done" }); await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const controller = new AbortController();
+  const run = execute(routine, { signal: controller.signal, abort(reason) { aborted++; controller.abort(reason); } });
+  const input = await started.promise;
+  let submissions = 0;
+  const control = input.onInteraction({ type: "form", sessionId: "ses_routine", request: { id: "frm_routine", fields: [{ key: "name", type: "string", required: true }] }, signal: new AbortController().signal, settled: settled.promise, submit: async () => { submissions++; } });
+  await waitFor(() => cards.length === 1);
+  const custom = slackAction(cards[0], "pipa_custom_");
+  let modal;
+  const click = () => action({ actionId: custom.action_id, value: custom.value, threadId: thread.id, user: { userId: "U1" }, openModal: async value => { modal = value; } });
+  await click();
+  assert.ok(modal);
+  await writePrivateJson(paths.config, { ...config, allowedSlackChannelIds: ["C999"] });
+  if (early) {
+    await click();
+    assert.equal(aborted, 1);
+    const denied = assert.rejects(run);
+    result.resolve({ sessionId: "ses_routine", text: "done" });
+    await denied;
+    settled.resolve();
+    release.resolve();
+    await control;
+    return;
+  }
+  const lateAuthorization = click();
+  settled.resolve();
+  await lateAuthorization;
+  assert.equal(aborted, 0, "a denial finishing after native cutoff must not abort while the executor is still returning its result");
+  await writePrivateJson(paths.config, config);
+  result.resolve({ sessionId: "ses_routine", text: "done" });
+  assert.equal((await run).status, "succeeded");
+  await waitFor(() => deleting);
+  await writePrivateJson(paths.routines, { version: 1, routines: [{ ...routine, status: "completed", nextRunAt: null }] });
+  await click();
+  await modalSubmit({ privateMetadata: modal.privateMetadata, relatedThread: thread, user: { userId: "U1" }, values: { answer: "late" } });
+  assert.equal(aborted, 0);
+  assert.equal(submissions, 0);
+  await input.onResponse({ text: "still continuing" }, new AbortController().signal);
+  assert.deepEqual(posts, [{ markdown: "done" }, { markdown: "still continuing" }]);
+  release.resolve();
+  await control;
 });
 
 test("routine scheduler distinguishes unavailable config from a disallowed destination", async () => {
@@ -2543,7 +3124,7 @@ test("routine scheduler distinguishes unavailable config from a disallowed desti
   await app.shutdown();
 });
 
-test("routine deactivation after execution suppresses final delivery", async () => {
+for (const backgroundResponses of [false, true]) test(`routine deactivation after execution suppresses final delivery (${backgroundResponses ? "v2" : "v1"})`, async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "pipa-routine-app-"));
   const paths = pipaPaths(home);
   let now = "2026-08-29T12:00:00.000Z";
@@ -2563,7 +3144,9 @@ test("routine deactivation after execution suppresses final delivery", async () 
   let intervalTick;
   let finish;
   let started = false;
+  let scheduler;
   const posts = [];
+  const retired = [];
   const app = await startPipa({
     paths,
     config,
@@ -2571,13 +3154,20 @@ test("routine deactivation after execution suppresses final delivery", async () 
     routineNow: () => now,
     setRoutineInterval(callback) { intervalTick = callback; return { unref() {} }; },
     clearRoutineInterval() {},
+    createRoutineScheduler: (options) => {
+      scheduler = createRoutineScheduler(options);
+      return scheduler;
+    },
     chat: {
       onNewMention() {}, onSubscribedMessage() {},
       thread(id) { return { id, post: async (payload) => posts.push(payload) }; },
       async initialize() {}, async shutdown() {},
     },
     executor: {
-      async runTurn() {
+      capabilities: { backgroundResponses },
+      async retireRoutineObserver(id) { retired.push(id); },
+      async runTurn(input) {
+        await input.onSession("ses_cancelled");
         started = true;
         await new Promise((resolve) => finish = resolve);
         return { text: "must not post", sessionId: "ses_cancelled" };
@@ -2596,8 +3186,9 @@ test("routine deactivation after execution suppresses final delivery", async () 
   state.routines[0].nextRunAt = null;
   await writePrivateJson(paths.routines, state);
   finish();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await scheduler.drain();
   assert.deepEqual(posts, []);
+  assert.deepEqual(retired, backgroundResponses ? ["ses_cancelled"] : []);
   assert.equal(JSON.parse(await readFile(paths.routines, "utf8")).routines[0].lastRun, null);
   await app.shutdown();
 });
@@ -2708,8 +3299,8 @@ for (const startupTimeoutMs of [undefined, 60_000]) test(`aborting pending Chat 
   const entered = Promise.withResolvers();
   const events = [];
   const reason = new Error("cancel pending initialization");
-  const starting = startPipaRuntime({
-    signal: controller.signal, startupTimeoutMs,
+  const starting = startPipa({
+    routinesEnabled: true, signal: controller.signal, startupTimeoutMs,
     chat: { onNewMention() {}, onSubscribedMessage() {},
       initialize() { entered.resolve(); return new Promise(() => undefined); },
       async shutdown() { events.push("chat-stop"); } },
@@ -3638,3 +4229,284 @@ async function waitFor(predicate) {
   }
   throw new Error("Timed out waiting for test condition.");
 }
+
+test("local task review shares native form and permission settlement with Slack", async () => {
+  const posted = [], updated = [];
+  const thread = slackInteractionThread({ posted, updated });
+  let task = { id: "task-1", status: "Running", sessionId: "ses_task" };
+  const controls = createPendingInteractions(["U1"], async () => [task]);
+  let permitted = true, rejectNative = true;
+  const nativeReceipt = Promise.withResolvers();
+  const nativeEntered = Promise.withResolvers();
+  const context = { thread, authorize: async () => { if (!permitted) throw new Error("revoked"); } };
+  const decisions = [];
+  const request = { id: "frm_task", sessionID: "ses_task", title: "Setup", fields: [{ key: "count", type: "integer", required: true }] };
+  const signal = AbortSignal.timeout(5000);
+  const form = controls.onInteraction(context, { type: "form", sessionId: "ses_task", request, signal,
+    submit: async (value, authorize) => { assert.equal(await authorize(), true); if (rejectNative) { nativeEntered.resolve(); await nativeReceipt.promise; throw new Error("native rejection"); } decisions.push(value); } });
+  await waitFor(() => posted.length === 1);
+  assert.deepEqual(await controls.taskReview.list(), [{ taskId: task.id, type: "form", sessionId: task.sessionId, request }]);
+  const payload = { type: "form", sessionId: task.sessionId, requestId: request.id, decision: { type: "answer", answer: { count: 3 } } };
+  await assert.rejects(controls.taskReview.reply(task.id, { ...payload, requestId: "other" }), /no longer pending/u);
+  task = { ...task, status: "Done" };
+  assert.deepEqual(await controls.taskReview.list(), []);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  task = { ...task, status: "Review" };
+  permitted = false;
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  permitted = true;
+  const rejected = assert.rejects(controls.taskReview.reply(task.id, payload), /rejected/u);
+  await nativeEntered.promise;
+  assert.deepEqual(await controls.taskReview.list(), [{ taskId: task.id, type: "form", sessionId: task.sessionId, request, busy: true }]);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  nativeReceipt.resolve();
+  await rejected;
+  assert.equal((await controls.taskReview.list()).length, 1);
+  rejectNative = false;
+  await controls.taskReview.reply(task.id, payload);
+  assert.deepEqual(await form, payload.decision);
+  assert.deepEqual(decisions, [payload.decision]);
+  assert.match(JSON.stringify(updated), /Form submitted/u);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  const permission = controls.onInteraction(context, { type: "permission", sessionId: task.sessionId, signal,
+    request: { id: "per_task", action: "read", resources: ["test"] },
+    submit: async (value, authorize) => { assert.equal(await authorize(), true); decisions.push(value); } });
+  await waitFor(() => posted.length === 2);
+  const allow = slackAction(posted[1], "pipa_permission_once_");
+  await controls.taskReview.reply(task.id, { type: "permission", sessionId: task.sessionId, requestId: "per_task", decision: { type: "reject" } });
+  assert.deepEqual(await permission, { type: "reject" });
+  await controls.onAction({ actionId: allow.action_id, value: allow.value, threadId: thread.id, user: { userId: "U1" } });
+  assert.deepEqual(decisions, [payload.decision, { type: "reject" }]);
+  assert.deepEqual(await controls.taskReview.list(), []);
+  const external = Promise.withResolvers();
+  const expired = controls.onInteraction(context, { type: "form", sessionId: task.sessionId, request, signal, settled: external.promise,
+    submit: async () => { assert.fail("Externally settled request must not be submitted"); } });
+  await waitFor(() => posted.length === 3);
+  external.resolve();
+  assert.deepEqual(await expired, { type: "cancelled" });
+  assert.deepEqual(await controls.taskReview.list(), []);
+  await assert.rejects(controls.taskReview.reply(task.id, payload), /no longer pending/u);
+  const dismiss = controls.onInteraction(context, { type: "form", sessionId: task.sessionId, request, signal,
+    submit: async value => { assert.deepEqual(value, { type: "stop" }); } });
+  await waitFor(() => posted.length === 4);
+  await controls.taskReview.reply(task.id, { ...payload, decision: { type: "reject" } });
+  assert.deepEqual(await dismiss, { type: "stop" });
+  assert.match(JSON.stringify(updated.at(-1)), /Dismissed\./u);
+});
+
+test("task review omits ambiguous claims and settles queued and in-flight Slack cards", async () => {
+  const posted = [], updated = [];
+  const thread = slackInteractionThread({ posted, updated });
+  const postedReceipt = Promise.withResolvers();
+  thread.adapter.webClient.chat.postMessage = async message => {
+    posted.push(message);
+    return postedReceipt.promise;
+  };
+  const task = { id: "task-1", status: "Running", sessionId: "ses_task" };
+  const anotherTask = { ...task, id: "task-2", status: "Review" };
+  let tasks = [task];
+  const controls = createPendingInteractions(["U1"], async () => tasks);
+  const decisions = [];
+  const signal = AbortSignal.timeout(5000);
+  const context = { thread, authorize: async () => {} };
+  let ambiguousDuringSubmit = false;
+  const submit = async (value, authorize) => {
+    if (ambiguousDuringSubmit) tasks = [task, anotherTask];
+    if (authorize && !await authorize()) return false;
+    decisions.push(value);
+  };
+  const first = controls.onInteraction(context, { type: "permission", sessionId: task.sessionId, signal,
+    request: { id: "per_task", action: "read", resources: ["test"] }, submit });
+  await waitFor(() => posted.length === 1);
+  const second = controls.onInteraction(context, { type: "form", sessionId: task.sessionId, signal,
+    request: { id: "frm_task", title: "Setup", fields: [{ key: "count", type: "integer" }] }, submit });
+  const permission = { type: "permission", sessionId: task.sessionId, requestId: "per_task", decision: { type: "reply", reply: "once" } };
+  const form = { type: "form", sessionId: task.sessionId, requestId: "frm_task", decision: { type: "answer", answer: { count: 3 } } };
+  assert.deepEqual((await controls.taskReview.list()).map(item => item.request.id), ["per_task", "frm_task"]);
+  tasks = [task, anotherTask];
+  assert.deepEqual(await controls.taskReview.list(), []);
+  await assert.rejects(controls.taskReview.reply(task.id, permission), /no longer pending/u);
+  await assert.rejects(controls.taskReview.reply(anotherTask.id, form), /no longer pending/u);
+  assert.deepEqual(decisions, []);
+  tasks = [task];
+  ambiguousDuringSubmit = true;
+  await assert.rejects(controls.taskReview.reply(task.id, form), /no longer pending/u);
+  assert.deepEqual(decisions, []);
+  ambiguousDuringSubmit = false;
+  tasks = [task, { ...anotherTask, status: "Done" }];
+  await controls.taskReview.reply(task.id, form);
+  assert.deepEqual(await second, form.decision);
+  assert.equal(posted.length, 1, "a settled queued request must not post a Slack card");
+  await controls.taskReview.reply(task.id, permission);
+  assert.deepEqual(await controls.taskReview.list(), []);
+  postedReceipt.resolve({ ts: "2.0" });
+  assert.deepEqual(await first, permission.decision);
+  assert.equal(updated.length, 1, "the in-flight Slack card must be settled after posting");
+  const allow = slackAction(posted[0], "pipa_permission_once_");
+  await controls.onAction({ actionId: allow.action_id, value: allow.value, threadId: thread.id, user: { userId: "U1" } });
+  assert.deepEqual(decisions, [form.decision, permission.decision]);
+  assert.equal(posted.length, 1);
+  tasks = [task, anotherTask];
+  const slackOnly = controls.onInteraction(context, { type: "permission", sessionId: task.sessionId, signal,
+    request: { id: "per_slack", action: "read", resources: ["test"] }, submit });
+  await waitFor(() => posted.length === 2);
+  assert.deepEqual(await controls.taskReview.list(), []);
+  const slackAllow = slackAction(posted[1], "pipa_permission_once_");
+  await controls.onAction({ actionId: slackAllow.action_id, value: slackAllow.value, threadId: thread.id, user: { userId: "U1" } });
+  assert.deepEqual(await slackOnly, permission.decision);
+  assert.deepEqual(decisions, [form.decision, permission.decision, permission.decision]);
+});
+
+test("owner task view projects concrete authorized mappings and signed authors without rewriting task records", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-task-links-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", workingDirectory: home, allowedSlackChannelIds: ["C1"] };
+  const mappings = new Map([["slack:C1:123.456", "ses_agent"], ["slack:C1:", "ses_unmapped"]]);
+  const { taskSigningKey, createTaskService } = await import("../src/task-service.mjs");
+  const keyFile = path.join(paths.directory, "task-key.json");
+  const app = await startPipa({ paths, config, loadCurrentConfig: async () => config,
+    chat: { onNewMention() {}, onSubscribedMessage() {}, async initialize() {}, async shutdown() {}, thread: id => slackInteractionThread({ id }) },
+    executor: { stopAll() {} }, checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [...mappings.keys()], get: id => mappings.get(id), set: async (id, value) => mappings.set(id, value) },
+  });
+  t.after(async () => { await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const { reference } = createTaskService({}, await taskSigningKey(keyFile));
+  const owner = { actor: "owner" };
+  const agent = { ...owner, runRef: reference("ses_agent") };
+  await app.task({ action: "add", input: { title: "Mapped", status: "Ready" } }, owner);
+  await app.task({ action: "claim", id: 1 }, agent);
+  await app.task({ action: "comment", id: 1, input: { text: "See https://example.com/a and https://example.com/b" } }, agent);
+  await app.task({ action: "comment", id: 1, input: { text: "Owner" } }, owner);
+  await app.task({ action: "edit", id: 1, input: { status: "Done" } }, agent);
+  await app.task({ action: "add", input: { title: "Unmapped", status: "Ready", source: "https://example.slack.com/archives/C1/p123456", resultLinks: ["https://example.com/legacy"] } }, owner);
+  await app.task({ action: "claim", id: 2 }, { ...owner, runRef: reference("ses_unmapped") });
+  await app.task({ action: "edit", id: 2, input: { status: "Done" } }, owner);
+  const raw = await app.task({ action: "show", id: 1 }, owner);
+  const [view, unmapped] = await app.listTaskView();
+  assert.equal(unmapped.slackThreadUrl, undefined);
+  assert.deepEqual(unmapped.comments, []);
+  assert.deepEqual(unmapped.resultLinks, ["https://example.com/legacy"]);
+  assert.equal(view.slackThreadUrl, "https://example.slack.com/archives/C1/p123456");
+  assert.deepEqual(view.comments, [{ ...raw.comments[0], displayAuthor: "Pipa" }, raw.comments[1]]);
+  assert.equal(raw.slackThreadKey, undefined);
+  mappings.set("slack:C1:999.0", "ses_agent");
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, undefined);
+  mappings.delete("slack:C1:999.0");
+  config.allowedSlackChannelIds = ["C2"];
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, undefined);
+  config.allowedSlackChannelIds = [];
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, view.slackThreadUrl);
+  assert.deepEqual(await app.task({ action: "show", id: 1 }, owner), raw);
+});
+
+for (const threadTs of [null, "9.0"]) test(`routine task thread receipt remains truthful before and after settlement (${threadTs ? "thread" : "channel"})`, async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-task-routine-link-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home, allowedSlackChannelIds: ["C1"], allowedSlackUserIds: ["U1"] };
+  const routine = normalizeRoutine({ id: "scheduled", prompt: "work", schedule: { type: "once", at: "2026-08-29T13:00:00Z" }, timezone: "UTC", destination: { channelId: "C1", threadTs } }, "2026-08-29T12:00:00Z");
+  await writePrivateJson(paths.config, config);
+  await writePrivateJson(paths.routines, { version: 1, routines: [routine] });
+  const cards = [], updated = [];
+  const mappings = new Map(threadTs ? [[`slack:C1:${threadTs}`, "ses_previous"]] : []);
+  const thread = slackInteractionThread({ id: `slack:C1:${threadTs ?? ""}`, posted: cards, updated });
+  thread.post = async () => ({ id: "2.0" });
+  const started = Promise.withResolvers(), result = Promise.withResolvers();
+  let execute;
+  const app = await startPipa({ paths, config, routinesEnabled: true,
+    createRoutineScheduler(options) { execute = options.execute; return { start() {}, stop() {}, async drain() {} }; },
+    chat: { onNewMention() {}, onSubscribedMessage() {}, thread: id => id === thread.id ? thread : slackInteractionThread({ id }), async initialize() {}, async shutdown() {} },
+    checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [...mappings.keys()], get: id => mappings.get(id), set: async (id, value) => mappings.set(id, value) },
+    executor: { stopAll() {}, async runTurn(input) { await input.onSession("ses_routine"); started.resolve(input); return result.promise; } },
+  });
+  t.after(async () => { result.resolve({ sessionId: "ses_routine", text: "done" }); await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const { taskSigningKey, createTaskService } = await import("../src/task-service.mjs");
+  const { reference } = createTaskService({}, await taskSigningKey(path.join(paths.directory, "task-key.json")));
+  const owner = { actor: "owner" };
+  const agent = { ...owner, runRef: reference("ses_routine") };
+  await app.task({ action: "add", input: { title: "Routine", status: "Ready" } }, owner);
+  await app.task({ action: "claim", id: 1 }, agent);
+  if (threadTs) {
+    await app.task({ action: "add", input: { title: "Previous", status: "Ready" } }, owner);
+    await app.task({ action: "claim", id: 2 }, { ...owner, runRef: reference("ses_previous") });
+    await app.task({ action: "edit", id: 2, input: { status: "Done" } }, owner);
+  }
+  assert.equal((await app.listTaskView())[0].slackThreadUrl, undefined);
+  const controller = new AbortController();
+  const run = execute(routine, { signal: controller.signal, abort: reason => controller.abort(reason) });
+  const input = await started.promise;
+  const posted = input.onInteraction({ type: "permission", sessionId: "ses_routine", request: { id: "per_test", permission: "read", patterns: ["file"] }, signal: controller.signal, submit: async () => true });
+  const prefix = "https://example.slack.com/archives/C1/p";
+  await waitFor(async () => (await app.listTaskView())[0].slackThreadUrl === prefix + (threadTs ? "90" : "10"));
+  const { createTaskStore } = await import("../src/tasks.mjs");
+  const persisted = createTaskStore(path.join(paths.directory, "tasks.json"));
+  const before = await persisted.list();
+  await app.taskReview.reply(1, { type: "permission", sessionId: "ses_routine", requestId: "per_test", decision: { type: "reply", reply: "once" } });
+  await posted;
+  assert.equal(updated.length, 1);
+  assert.deepEqual(await app.taskReview.list(), []);
+  assert.deepEqual(await persisted.list(), before);
+  await app.task({ action: "edit", id: 1, input: { status: "Done" } }, agent);
+  result.resolve({ sessionId: "ses_routine", text: "done" });
+  assert.equal((await run).status, "succeeded");
+  const tasks = await app.listTaskView();
+  assert.equal(tasks[0].slackThreadUrl, prefix + (threadTs ? "90" : "20"));
+  if (threadTs) assert.equal(tasks[1].slackThreadUrl, prefix + "90");
+});
+
+test("overlapping routine result bindings retain each displaced task independently of other threads", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "pipa-task-rebind-"));
+  const paths = pipaPaths(home);
+  const config = { botName: "Pipa", slackAppToken: "xapp-test", slackBotToken: "xoxb-test", workingDirectory: home, allowedSlackChannelIds: ["C1", "C2"] };
+  const routines = ["middle", "latest", "other"].map(id => normalizeRoutine({ id, prompt: id,
+    schedule: { type: "once", at: "2026-08-29T13:00:00Z" }, timezone: "UTC", destination: { channelId: id === "other" ? "C2" : "C1", threadTs: "9.0" } }, "2026-08-29T12:00:00Z"));
+  await writePrivateJson(paths.config, config);
+  await writePrivateJson(paths.routines, { version: 1, routines });
+  const key = "slack:C1:9.0", otherKey = "slack:C2:9.0";
+  const mappings = new Map([[key, "ses_original"], [otherKey, "ses_otheroriginal"]]);
+  const retained = Promise.withResolvers(), release = Promise.withResolvers();
+  const posts = [], retired = [];
+  let execute, configReads = 0;
+  const app = await startPipa({ paths, config, routinesEnabled: true,
+    async loadCurrentConfig() {
+      if (++configReads === 1) { retained.resolve(); await release.promise; }
+      return config;
+    },
+    createRoutineScheduler(options) { execute = options.execute; return { start() {}, stop() {}, async drain() {} }; },
+    chat: { onNewMention() {}, onSubscribedMessage() {}, thread: id => ({ ...slackInteractionThread({ id }), post: async message => { posts.push(message.markdown); return { id: "10.0" }; } }), async initialize() {}, async shutdown() {} },
+    checkSlackToken: async () => ({ url: "https://example.slack.com/" }),
+    sessionStore: { keys: () => [...mappings.keys()], get: id => mappings.get(id), set: async (id, value) => mappings.set(id, value) },
+    executor: { capabilities: { backgroundResponses: true }, stopAll() {}, async retireRoutineObserver(id) { retired.push(id); },
+      async runTurn(input) { const sessionId = `ses_${input.prompt}`; await input.onSession(sessionId); return { sessionId, text: input.prompt }; } },
+  });
+  const runs = [];
+  t.after(async () => { release.resolve(); await Promise.allSettled(runs); await app.shutdown(); await rm(home, { recursive: true, force: true }); });
+  const { taskSigningKey, createTaskService } = await import("../src/task-service.mjs");
+  const { reference } = createTaskService({}, await taskSigningKey(path.join(paths.directory, "task-key.json")));
+  const owner = { actor: "owner" };
+  for (const session of ["original", "middle", "latest", "otheroriginal", "other"]) {
+    const task = await app.task({ action: "add", input: { title: session, status: "Ready" } }, owner);
+    await app.task({ action: "claim", id: task.id }, { ...owner, runRef: reference(`ses_${session}`) });
+    await app.task({ action: "edit", id: task.id, input: { status: "Done" } }, owner);
+  }
+  const run = routine => {
+    const controller = new AbortController();
+    const result = execute(routine, { signal: controller.signal, abort: reason => controller.abort(reason) });
+    runs.push(result);
+    return result;
+  };
+  run(routines[0]);
+  await retained.promise;
+  run(routines[1]);
+  await waitFor(() => posts.includes("latest"));
+  // A different destination can finish while the first destination is waiting.
+  run(routines[2]);
+  await waitFor(() => mappings.get(otherKey) === "ses_other");
+  release.resolve();
+  assert.deepEqual((await Promise.all(runs)).map(outcome => outcome.status), ["succeeded", "succeeded", "succeeded"]);
+  assert.equal(mappings.get(key), "ses_latest");
+  assert.deepEqual(retired.sort(), ["ses_middle", "ses_original", "ses_otheroriginal"]);
+  assert.deepEqual((await app.listTaskView()).map(task => task.slackThreadUrl), [
+    ...Array(3).fill("https://example.slack.com/archives/C1/p90"), ...Array(2).fill("https://example.slack.com/archives/C2/p90"),
+  ]);
+});

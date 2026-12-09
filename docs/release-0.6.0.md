@@ -1,5 +1,7 @@
 # Pipa 0.6.0 release preparation
 
+> Published. `0.6.0` is on npm and `latest` has since moved past it; this preparation record is retained as history. The status lines below describe the preparation moment.
+
 **Publication: PENDING.** This is a stable-channel preparation, not evidence that
 `0.6.0` is available. At preparation, npm `latest` is `0.5.6` and `beta` is
 `0.6.0-beta.5`; the human publisher must recheck immediately before publication.
@@ -20,7 +22,7 @@ original commits, dates, failures, unobserved cases, and coverage limits; daily-
 acceptance is not an exhaustive test receipt. This decision does not assert that
 the full matrix passed, certify every provider/client, or set `releaseQualified`
 to true. Windows native is `—` (not run), not a pass. Generic future qualification
-policy remains in [CONTRIBUTING](../CONTRIBUTING.md#stable-release).
+policy at the time is preserved in [CONTRIBUTING](https://github.com/lunchpaillola/pipa/blob/db0b55f/CONTRIBUTING.md#stable-release).
 
 Required exact-version verification:
 

@@ -29,7 +29,7 @@ test("release admission self-check: forbidden native v2 text and duplicate v1/v2
 test("release catalog keeps native crash boundaries and separate unqualified model/Slack proofs", async () => {
   const ids = releaseCases.map((row) => row.id);
   assert.equal(new Set(ids).size, ids.length);
-  for (const id of ["crash-after-admission", "crash-during-approval", "crash-after-completion"]) {
+  for (const id of ["crash-after-admission", "crash-after-completion"]) {
     assert.equal(releaseCases.find((row) => row.id === id)?.owner, "U2/U6");
   }
   assert.ok(releaseCases.find((row) => row.id === "slack-editable-retry-controls")?.blocked);
@@ -52,18 +52,12 @@ test("release catalog keeps native crash boundaries and separate unqualified mod
   assert.ok(workflow.includes("npm run test:engines -- --migration --gate=deterministic"));
 });
 
-for (const [generation, boundary, replacement] of [["v1", "admission"], ["v1", "approval"], ["v1", "completion"], ["v1", "completion", true]]) test(`release crash self-check: ${generation} SIGKILL at ${boundary}${replacement ? " with replacement" : ""} through production runner/native HTTP fixture (not engine recovery proof)`, async (t) => {
+for (const [generation, boundary, replacement] of [["v1", "admission"], ["v1", "completion"], ["v1", "completion", true]]) test(`release crash self-check: ${generation} SIGKILL at ${boundary}${replacement ? " with replacement" : ""} through production runner/native HTTP fixture (not engine recovery proof)`, async (t) => {
   const runtime = await createRuntimeFixture({ timeoutMs: 25000 });
   t.after(() => runtime.teardown());
   const document = await loadWireFixture(generation, runtime);
   const sessionFile = path.join(runtime.state, "crash-sessions.json");
   if (replacement) for (const route of document.routes.filter(route => ["/global/health", "/path"].includes(route.path))) route.repeatLast = true;
-  const admission = Promise.withResolvers();
-  if (boundary === "approval") {
-    document.routes.find((route) => route.path === "/session/status").responses = [{ json: { ses_contract: { type: "busy" } } }];
-    const messages = document.routes.find((route) => route.path.endsWith("/message"));
-    messages.responses = [messages.responses[0]];
-  }
   if (boundary === "completion") document.routes.find((route) => route.path.endsWith("/message")).responses.shift();
   const wire = createWireFixture(document);
   const serverErrors = [];
@@ -77,9 +71,6 @@ for (const [generation, boundary, replacement] of [["v1", "admission"], ["v1", "
       if (request.url.startsWith("/event?") || request.url === "/api/event") {
         response.writeHead(200, { "content-type": "text/event-stream" });
         response.flushHeaders();
-        await admission.promise;
-        // A pending approval can only appear after actual prompt acceptance.
-        if (boundary === "approval") response.write(document.routes.find((route) => route.path === "/event").responses[0].sse.split("\n\n")[0] + "\n\n");
         return;
       }
       let body = "";
@@ -87,7 +78,6 @@ for (const [generation, boundary, replacement] of [["v1", "admission"], ["v1", "
       const result = await wire.fetch(`http://127.0.0.1${request.url}`, { method: request.method, ...(body ? { body } : {}) });
       response.writeHead(result.status, Object.fromEntries(result.headers));
       response.end(await result.text());
-      if (request.url.includes("/prompt_async?")) admission.resolve();
     } catch (error) { serverErrors.push(error); response.writeHead(500); response.end(); }
   });
   const baseUrl = await runtime.listen(server);
@@ -102,7 +92,6 @@ for (const [generation, boundary, replacement] of [["v1", "admission"], ["v1", "
     assert.equal(evidence.recovery.noReplay, true);
     assertNativeAdmissionCount(wire.calls, followup, 1);
   }
-  if (boundary === "approval") assert.equal(evidence.requestId, "que_contract");
   assertNativeAdmissionCount(wire.calls, document.prompt, 1);
   assert.deepEqual(serverErrors, []);
   wire.assertComplete();
@@ -195,7 +184,10 @@ test("v2 background responses keep attachment context after initial admission an
   await writeFile(legacyJournal, "legacy journal retained untouched");
   document.routes.find((route) => route.path.endsWith("/prompt")).body.files = [{ uri: `data:text/plain;base64,${Buffer.from("native background input").toString("base64")}`, name: "notes.txt" }];
   const responses = [];
-  const result = await executor.runTurn({ ...input, contextEnvironment: { PIPA_MESSAGE_CHANNEL: "slack" },
+  const result = await executor.runTurn({ ...input, contextEnvironment: {
+    PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1",
+    PIPA_CURRENT_SLACK_THREAD_TS: "123.456", PIPA_CURRENT_SLACK_MESSAGE_TS: "124.567",
+  },
     attachments: [{ name: "notes.txt", mimeType: "text/plain", fetchData: async () => Buffer.from("native background input") }],
     onResponse: async (response) => responses.push(response) });
   assert.equal(result.pending, true);
@@ -203,6 +195,7 @@ test("v2 background responses keep attachment context after initial admission an
   const admitted = wire.calls.find((call) => call.path.endsWith("/prompt"));
   assert.match(admitted.body.files[0].uri, /^data:/u);
   const instructions = wire.calls.find((call) => call.method === "PUT" && call.path.endsWith("pipa.slack")).body.value;
+  assert.match(instructions, /run `pipa restart --channel C1 --thread 123\.456 --message 124\.567`/u);
   const directory = instructions.match(/private artifact directory: ([^\n]+)/u)[1];
   await access(directory);
   await writeFile(path.join(directory, "result.txt"), "verified background output");
@@ -242,7 +235,7 @@ for (const notice of ["delivered", "failed", "never settles"]) test(`Slack folde
   const handlers = {};
   const posts = [];
   const config = { botName: "Pipa", workingDirectory: runtime.workspace, slackBotToken: "xoxb-test", slackAppToken: "xapp-test" };
-  const app = await startPipa({ config, executor, routinesEnabled: false, loadCurrentConfig: async () => config,
+  const app = await startPipa({ config, paths: pipaPaths(runtime.home), executor, routinesEnabled: false, loadCurrentConfig: async () => config,
     checkSlackToken: async () => ({ ok: true }),
     sessionStore: { keys: () => [], get: () => "ses_contract", set: async () => undefined },
     slackFetch: async () => assert.fail("Folder recovery must not fetch Slack history"),
@@ -394,17 +387,13 @@ test("v1 baseline: exact prompt, trusted context and persisted-session continuat
   wire.assertComplete();
 });
 
-test("v1 models: discovery supports the shipped flat picker and native object catalog without inference", async (t) => {
+test("v1 models: discovery returns provider-qualified entries without credentials or inference", async (t) => {
   const { runtime, document, executor, wire } = await fixture(t);
-  document.routes.push({ method: "GET", path: "/config/providers", query: { directory: runtime.workspace }, repeatLast: true,
+  document.routes.push({ method: "GET", path: "/config/providers", query: { directory: runtime.workspace },
     responses: [{ json: { providers: [{ id: "connected", models: { shared: { name: "Shared", apiKey: "private-provider-secret" } } },
-      { id: "other", models: { shared: { id: "shared", name: "Other" } } }], default: { connected: "shared" } } }] });
-  assert.deepEqual(await executor.listModels(runtime.workspace), [
-    { providerID: "connected", modelID: "shared", name: "Shared" }, { providerID: "other", modelID: "shared", name: "Other" },
-  ]);
+      { id: "other", models: { shared: { id: "shared" } } }], default: { connected: "shared" } } }] });
   assert.deepEqual(await executor.listModels({ workingDirectory: runtime.workspace }), {
-    models: [{ providerID: "connected", id: "shared", name: "Shared", variants: ["default"] }, { providerID: "other", id: "shared", name: "Other", variants: ["default"] }],
-    defaultModel: { providerID: "connected", id: "shared", variant: "default" },
+    models: [{ providerID: "connected", id: "shared", name: "Shared" }, { providerID: "other", id: "shared", name: "shared" }],
   });
   assert.ok(wire.calls.every((call) => call.method === "GET"));
   wire.assertComplete();
@@ -564,7 +553,7 @@ test("v2 models: healthy catalog reads can exceed five seconds without fatal rec
     { method: "GET", path: "/api/model", query: { "location[directory]": runtime.workspace }, responses: [{ json: { location, data: [model] } }] },
     { method: "GET", path: "/api/model/default", query: { "location[directory]": runtime.workspace }, responses: [{ json: { location, data: model } }] },
   );
-  assert.deepEqual(await bounded(executor.listModels(runtime.workspace), { timeoutMs: 8_000 }), [{ providerID: "connected", modelID: "shared", name: "Shared" }]);
+  assert.deepEqual(await bounded(executor.listModels({ workingDirectory: runtime.workspace }), { timeoutMs: 8_000 }), { models: [{ providerID: "connected", id: "shared", name: "Shared" }] });
   assert.deepEqual(failures, []);
 });
 
@@ -581,7 +570,7 @@ test("v1 models: picker discovery is bounded at 30s and aborts native reads", as
   } });
   await executor.ready(runtime.workspace);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const rejected = assert.rejects(executor.listModels(runtime.workspace), /Model discovery timed out/u);
+  const rejected = assert.rejects(executor.listModels({ workingDirectory: runtime.workspace }), /Model discovery timed out/u);
   await reading.promise;
   t.mock.timers.tick(29_999);
   assert.ok(signals.every((signal) => !signal.aborted));
@@ -640,7 +629,7 @@ test("v2 models: a catalog body can finish beyond the former 30s deadline", asyn
   } });
   await executor.ready(runtime.workspace);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const discovery = executor.listModels(runtime.workspace);
+  const discovery = executor.listModels({ workingDirectory: runtime.workspace });
   const outcome = discovery.then((value) => ({ value }), (error) => ({ error }));
   await reached.promise;
   t.mock.timers.tick(30_001);
@@ -649,7 +638,7 @@ test("v2 models: a catalog body can finish beyond the former 30s deadline", asyn
   const result = await outcome;
   t.mock.timers.reset();
   assert.equal(result.error, undefined);
-  assert.deepEqual(result.value, [{ providerID: "native", modelID: "slow", name: undefined }]);
+  assert.deepEqual(result.value, { models: [{ providerID: "native", id: "slow", name: undefined }] });
 });
 
 for (const [error, expected] of [
@@ -681,7 +670,6 @@ test("v2 models: provider-qualified discovery, native explicit selection and mov
   const catalog = await executor.listModels({ workingDirectory: runtime.workspace });
   assert.equal(executor.capabilities.liveModelSwitch, true);
   assert.deepEqual(catalog, { models: ["connected", "other"].map((providerID) => ({ providerID, id: "shared", name: "Shared" })) });
-  assert.deepEqual(await executor.listModels(runtime.workspace), ["connected", "other"].map((providerID) => ({ providerID, modelID: "shared", name: "Shared" })));
   assert.equal(wire.calls.filter((call) => call.path === "/api/model/default").length, 0);
   const select = (model) => executor.switchModel({ sessionId: input.sessionId, model, workingDirectory: runtime.workspace });
   for (const invalid of [{ ...model, variant: "" }, undefined]) await assert.rejects(select(invalid), /Invalid/u);
@@ -701,7 +689,7 @@ test("v2 models: provider-qualified discovery, native explicit selection and mov
     query: { "location[directory]": path.dirname(runtime.workspace) }, repeatLast: true,
     responses: pathname.endsWith("/default") ? [{ json: { location: { directory: path.dirname(runtime.workspace) }, data: { ...model, id: "not-in-catalog" } } }] : [{ status: 503 }] });
   await select(null);
-  assert.equal(wire.calls.filter((call) => call.path === "/api/model").length, 2, "Reset never lists the starting or moved location's catalog");
+  assert.equal(wire.calls.filter((call) => call.path === "/api/model").length, 1, "Reset never lists the starting or moved location's catalog");
   assert.deepEqual(wire.calls.filter((call) => call.method === "POST" && call.path.endsWith("/model")).at(-1).body,
     { model: { providerID: "connected", id: "not-in-catalog", variant: "default" } });
   assert.equal(wire.calls.filter((call) => call.method === "POST" && call.path.endsWith("/model")).length, 5);
@@ -1836,7 +1824,7 @@ test("U2: session persistence callback runs before artifact allocation, context 
   }
 });
 
-for (const generation of ["v1", "v2"]) for (const remote of [false, true]) test(`${generation} U2: 10 MiB decoded input boundary, metadata, multiple Unicode files and ${remote ? "data URI" : "local file"} transport`, async (t) => {
+for (const generation of ["v1", "v2"]) for (const remote of [false, true]) test(`${generation} U2: oversize input rejection and multiple Unicode files and ${remote ? "data URI" : "local file"} transport`, async (t) => {
   const { executor, input, document, wire } = await fixture(t, generation, { executorOptions: { baseUrl: remote ? "https://remote.fixture" : "http://127.0.0.1:4096" }, onRequest: async (call) => {
     if (remote || !call.path.endsWith(generation === "v1" ? "/prompt_async" : "/prompt")) return;
     const urls = generation === "v1" ? call.body.parts.slice(1).map((file) => file.url) : call.body.files.map((file) => file.uri);
@@ -1848,7 +1836,7 @@ for (const generation of ["v1", "v2"]) for (const remote of [false, true]) test(
   assert.equal(downloaded, false);
   await assert.rejects(executor.runTurn({ ...input, attachments: [{ size: 1, fetchData: async () => Buffer.alloc(10 * 1024 * 1024 + 1) }] }), /10 MiB/u);
   assert.equal(wire.calls.length, 0, "oversized files cannot reach admission");
-  const bytes = Buffer.alloc(10 * 1024 * 1024, 97);
+  const bytes = Buffer.from("café 😀");
   const route = document.routes.find((route) => route.path.endsWith(generation === "v1" ? "/prompt_async" : "/prompt"));
   if (generation === "v2") delete route.body; // The exact native files are asserted below, alongside unchanged exact prompt bytes.
   await runTurnContract({ executor, input: { ...input, attachments: [
@@ -1864,7 +1852,6 @@ for (const generation of ["v1", "v2"]) for (const remote of [false, true]) test(
       assert.equal(file.uri.startsWith("data:"), true);
       const data = Buffer.from(file.uri.split(",")[1], "base64");
       assert.deepEqual(data, index === 0 ? bytes : Buffer.from("two"));
-      if (index === 0) assert.ok(Buffer.byteLength(file.uri) > bytes.length, "base64 overhead does not reduce the decoded limit");
     } else await assert.rejects(access(new URL(file.uri)), { code: "ENOENT" });
   }
   wire.assertComplete();

@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { cleanChildEnvironment } from "./opencode.mjs";
-import { isRunning, pipaPaths, readInstanceLock, writePrivateJson } from "./state.mjs";
+import { pipaPaths, readInstanceLock, verifyInstanceOwner, writePrivateJson } from "./state.mjs";
 
 const WORKER = fileURLToPath(import.meta.url);
 const CLI = fileURLToPath(new URL("../bin/pipa.mjs", import.meta.url));
@@ -49,24 +49,26 @@ async function publish(file, value) {
   } finally { await rm(temporary, { force: true }); }
 }
 
+function validRestartDestination(destination) {
+  return typeof destination.channelId === "string" && /^[A-Z][A-Z0-9]+$/u.test(destination.channelId)
+    && (destination.threadTs === undefined || /^\d+\.\d+$/u.test(destination.threadTs))
+    && (destination.messageTs === undefined || /^\d+\.\d+$/u.test(destination.messageTs));
+}
+
 function validRequest(request, identity) {
   return request && validId(request.id) && request.id === request.generation
     && same(request, identity) && Number.isFinite(request.createdAt)
     && request.expiresAt === request.createdAt + ACCEPT_MS
-    && (!request.destination || (typeof request.destination.channelId === "string"
-      && /^[A-Z][A-Z0-9]+$/u.test(request.destination.channelId)
-      && (request.destination.threadTs === undefined || /^\d+\.\d+$/u.test(request.destination.threadTs))));
+    && (!request.destination || validRestartDestination(request.destination));
 }
 
 // Generation is identity, not a grant: local execution keeps the existing local-user authority.
-export async function requestRestart({ home, running = isRunning, now = Date.now, destination } = {}) {
+export async function requestRestart({ home, now = Date.now, destination } = {}) {
   home = homePath(home);
   const identity = await readInstanceLock(pipaPaths(home).lock);
-  if (!identity || !running(identity.pid)) throw new Error("Pipa is not running.");
-  if (!identity.generation) throw new Error("This Pipa needs one manual stop/start before restart is available.");
+  if (!verifyInstanceOwner(identity)) throw new Error("Pipa is not running. Run `pipa start` to recover a stale lock.");
   const createdAt = now();
-  if (destination && (!/^[A-Z][A-Z0-9]+$/u.test(destination.channelId ?? "")
-    || (destination.threadTs !== undefined && !/^\d+\.\d+$/u.test(destination.threadTs)))) {
+  if (destination && !validRestartDestination(destination)) {
     throw new Error("Invalid restart destination.");
   }
   const request = { ...identity, id: identity.generation, createdAt, expiresAt: createdAt + ACCEPT_MS, ...(destination ? { destination } : {}) };
@@ -208,7 +210,7 @@ export function startRestartWatcher({ home, identity, shutdown, spawn: spawnImpl
       phase = "cleanup";
       let timer;
       try {
-        await Promise.race([Promise.resolve().then(shutdown), new Promise((_, reject) => {
+        await Promise.race([Promise.resolve().then(() => shutdown(request.destination)), new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error("Cleanup timed out.")), timing.cleanupMs);
         })]);
       } finally { clearTimeout(timer); }
@@ -225,7 +227,7 @@ export function startRestartWatcher({ home, identity, shutdown, spawn: spawnImpl
 }
 
 export async function runRestartWorker({ home, id, peer = process, spawn: spawnImpl = spawn,
-  environment = process.env, running = isRunning, limits = {} }) {
+  environment = process.env, running, limits = {} }) {
   home = homePath(home);
   const timing = { ...LIMITS, ...limits };
   const request = await readOptional(fileFor(home, id, "request"));
@@ -252,7 +254,7 @@ export async function runRestartWorker({ home, id, peer = process, spawn: spawnI
     while (true) {
       const lock = await readInstanceLock(pipaPaths(home).lock);
       if (lock && !same(lock, request)) throw new Error("Instance changed.");
-      if (!lock && !running(request.pid)) break;
+      if (!lock && !(running ? running(request.pid) : verifyInstanceOwner(request))) break;
       if (Date.now() >= deadline) throw new Error("Original instance did not stop.");
       await delay(timing.pollMs);
     }
@@ -268,7 +270,8 @@ export async function runRestartWorker({ home, id, peer = process, spawn: spawnI
     const ready = await receive(child, "ready", id, timing.readyMs);
     const replacement = await readInstanceLock(pipaPaths(home).lock);
     if (ready.pid !== child.pid || !validId(ready.generation) || ready.generation === request.generation
-      || !same(ready, replacement) || !running(ready.pid) || child.exitCode != null || child.signalCode != null) {
+      || !same(ready, replacement) || !(running ? running(ready.pid) : verifyInstanceOwner(replacement))
+      || child.exitCode != null || child.signalCode != null) {
       throw new Error("Replacement identity not confirmed.");
     }
     await send(child, { type: "accepted", id }, timing.armMs);

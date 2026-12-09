@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { abortable } from "../src/opencode-abort.mjs";
 import {
   cleanChildEnvironment,
   checkOpenCodeConnection,
@@ -267,7 +268,7 @@ for (const major of [1, 2]) test(`v${major} discovery waits for readiness before
   t.after(() => executor.stopAll());
   t.after(() => release.resolve());
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const outcome = executor.listModels("/work").then((value) => ({ value }), (error) => ({ error }));
+  const outcome = executor.listModels({ workingDirectory: "/work" }).then((value) => ({ value }), (error) => ({ error }));
   await requested.promise;
   t.mock.timers.tick(30_001);
   await new Promise(setImmediate);
@@ -280,7 +281,7 @@ for (const major of [1, 2]) test(`v${major} discovery waits for readiness before
     t.mock.timers.tick(1);
     assert.match((await outcome).error.message, /Model discovery timed out/u);
     assert.equal(discoverySignal.aborted, true);
-  } else assert.deepEqual((await outcome).value, []);
+  } else assert.deepEqual((await outcome).value, { models: [] });
   t.mock.timers.reset();
 });
 
@@ -301,6 +302,14 @@ test("a turn can be cancelled while unbounded readiness is pending, and stopAll 
   await cancelled;
   executor.stopAll();
   assert.equal(probeSignal.aborted, true);
+});
+
+test("an already-aborted wait preserves the abort reason and observes a late failure", async () => {
+  const reason = new Error("cancelled");
+  const operation = Promise.withResolvers();
+  await assert.rejects(abortable(operation.promise, AbortSignal.abort(reason)), (error) => error === reason);
+  operation.reject(new Error("operation failed after cancellation"));
+  await new Promise(setImmediate);
 });
 
 for (const method of ["switchModel", "listModels", "runTurn"]) test(`cancelled ${method} observes a readiness failure without an unhandled rejection`, async (t) => {
@@ -586,7 +595,7 @@ test("uses native sessions, prompt_async, status, messages, context, and file pa
     prompt,
     sessionId: "ses_1",
     workingDirectory: "/work",
-    contextEnvironment: { PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1", PIPA_CURRENT_SLACK_THREAD_TS: "123.456" },
+    contextEnvironment: { PIPA_MESSAGE_CHANNEL: "slack", PIPA_CURRENT_SLACK_CHANNEL_ID: "C1", PIPA_CURRENT_SLACK_THREAD_TS: "123.456", PIPA_CURRENT_SLACK_MESSAGE_TS: "124.567" },
     attachments: [attachment],
     model: { providerID: "openai", modelID: "gpt-test" },
   });
@@ -601,7 +610,7 @@ test("uses native sessions, prompt_async, status, messages, context, and file pa
   assert.match(promptBody.system, /PIPA_CURRENT_SLACK_THREAD_TS=123\.456/u);
   assert.match(promptBody.system, /If earlier context is needed, read the Slack thread/u);
   assert.match(promptBody.system, /consult `pipa routine --help`/u);
-  assert.match(promptBody.system, /run `pipa restart --channel C1 --thread 123\.456`/u);
+  assert.match(promptBody.system, /run `pipa restart --channel C1 --thread 123\.456 --message 124\.567`/u);
   assert.match(promptBody.system, /existing messaging authorization is sufficient/u);
   assert.match(promptBody.system, /pipa restart --status/u);
   assert.match(promptBody.system, /do not claim completion from the request alone/u);
@@ -705,12 +714,12 @@ test("model discovery can finish after Slack's acknowledgment deadline", async (
   } });
   t.after(() => { response.resolve(Response.json({ providers: [] })); executor.stopAll(); });
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const discovery = executor.listModels("/workspace");
+  const discovery = executor.listModels({ workingDirectory: "/workspace" });
   const signal = await reading.promise;
   t.mock.timers.tick(3_001);
   assert.equal(signal.aborted, false);
   response.resolve(Response.json({ providers: [{ id: "openai", models: { a: { id: "a", name: "A" } } }] }));
-  assert.deepEqual(await discovery, [{ providerID: "openai", modelID: "a", name: "A" }]);
+  assert.deepEqual(await discovery, { models: [{ providerID: "openai", id: "a", name: "A" }] });
 });
 
 test("configured model discovery uses authenticated workspace HTTP without inference", async (t) => {
@@ -721,17 +730,17 @@ test("configured model discovery uses authenticated workspace HTTP without infer
       assert.equal(init.headers.authorization, `Basic ${Buffer.from("pipa:secret").toString("base64")}`);
       return Response.json({ providers: [{ id: "openai", models: { a: { id: "a", name: "A", secret: "never returned" } } }], default: {} });
     } });
-  assert.deepEqual(await executor.listModels("/workspace"), [{ providerID: "openai", modelID: "a", name: "A" }]);
+  assert.deepEqual(await executor.listModels({ workingDirectory: "/workspace" }), { models: [{ providerID: "openai", id: "a", name: "A" }] });
   assert.deepEqual(calls, ["http://localhost:5555/config/providers?directory=%2Fworkspace"]);
   const broken = createOpenCodeExecutor({ baseUrl: "http://localhost:5555", fetch: async () => Response.json({ nope: true }) });
-  await assert.rejects(broken.listModels("/work"), /invalid model catalog/u);
+  await assert.rejects(broken.listModels({ workingDirectory: "/work" }), /invalid model catalog/u);
   const reading = Promise.withResolvers();
   const stalled = createOpenCodeExecutor({ baseUrl: "http://localhost:5555", fetch: async (_url, { signal }) => {
     reading.resolve(signal);
     return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
   } });
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const discovery = stalled.listModels("/work");
+  const discovery = stalled.listModels({ workingDirectory: "/work" });
   const rejected = assert.rejects(discovery, /timed out/u);
   const signal = await reading.promise;
   t.mock.timers.tick(29_999);
@@ -1279,6 +1288,43 @@ test("settles matching-session permission with exact reply payload", async () =>
   assert.deepEqual(settledBody, { reply: "always" });
 });
 
+test("v1 native question submission honors the responder eligibility callback", async () => {
+  let finished = false;
+  let replies = 0;
+  let checks = 0;
+  const outcome = Promise.withResolvers();
+  void outcome.promise.catch(() => undefined);
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url);
+    if (pathname === "/event") return sseResponse("question.asked", { sessionID: "ses_1", id: "req_1" });
+    if (pathname === "/permission") return jsonResponse([]);
+    if (pathname === "/question") return jsonResponse([{ sessionID: "ses_1", id: "req_1" }]);
+    if (pathname === "/session/status") return jsonResponse({ ses_1: { type: "idle" } });
+    if (pathname === "/session/ses_1/message") return jsonResponse(finished ? [{ info: { id: "new", role: "assistant", time: { completed: 1 } }, parts: [{ type: "text", text: "done" }] }] : []);
+    if (pathname.endsWith("/prompt_async")) return new Response(null, { status: 204 });
+    if (pathname === "/question/req_1/reply") { replies++; return jsonResponse({}); }
+    throw new Error(`Unexpected request: ${init.method ?? "GET"} ${url}`);
+  };
+  const executor = createOpenCodeExecutor({ baseUrl: "http://localhost:5555", fetch, pollIntervalMs: 1 });
+  await executor.runTurn({
+    prompt: "go", sessionId: "ses_1", workingDirectory: "/work",
+    onInteraction: async ({ submit }) => {
+      try {
+        const answer = { type: "answer", answers: [["Blue"]] };
+        assert.equal(await submit(answer, async () => { checks++; return false; }), false);
+        assert.equal(replies, 0);
+        await submit(answer, async () => { checks++; return true; });
+        outcome.resolve();
+      } catch (error) { outcome.reject(error); }
+      finally { finished = true; }
+      return { type: "cancelled" };
+    },
+  });
+  await outcome.promise;
+  assert.equal(checks, 2);
+  assert.equal(replies, 1);
+});
+
 test("reports a rejected permission when OpenCode completes without text", async () => {
   let prompted = false;
   let rejected = false;
@@ -1462,6 +1508,7 @@ test("Slack turns request concise delivery and return declared binary artifacts"
   assert.match(system, /For deeper work or larger deliverables/u);
   assert.match(system, /Keep naturally short answers inline/u);
   assert.match(system, /use the most suitable artifact format/u);
+  assert.doesNotMatch(system, /Vercel json-render/u);
   assert.equal(path.dirname(artifactDirectory), await realpath(os.tmpdir()));
   assert.equal(path.basename(artifactDirectory), "ses_1");
   assert.match(system, new RegExp(artifactDirectory.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"));
@@ -1475,6 +1522,49 @@ test("Slack turns request concise delivery and return declared binary artifacts"
     ["totals.csv", csv], ["brief.pdf", pdf], ["image.png", image],
   ]);
   await assert.rejects(access(artifactDirectory));
+});
+
+test("Slack rich replies return a Vercel card separately from their Markdown", async () => {
+  const markdown = "**On track.** Follow up Friday.";
+  const spec = { root: "card", elements: {
+    card: { type: "Card", props: { title: "Project pulse" }, children: ["fields"] },
+    fields: { type: "Fields", props: {}, children: ["status"] },
+    status: { type: "Field", props: { label: "Status", value: "On track" }, children: [] },
+  } };
+  const rich = "Rich reply: show project status";
+  const output = JSON.stringify({ pipaSlackReply: 1, markdown, card: spec });
+  const result = await artifactTurn({ prompt: rich, response: body => {
+    assert.match(body.system, /Vercel json-render spec/u);
+    return output;
+  } });
+  assert.equal(result.text, markdown);
+  assert.equal(result.slackCard.title, "Project pulse");
+  assert.deepEqual(result.slackCard.children[0].children.map(({ label, value }) => [label, value]), [["Status", "On track"]]);
+
+  spec.elements.status.type = "Button";
+  const invalid = await artifactTurn({ prompt: rich, response: () => `\`\`\`json\n${JSON.stringify({ pipaSlackReply: 1, markdown, card: spec })}\n\`\`\`` });
+  assert.equal(invalid.text, markdown);
+  assert.equal(invalid.slackCard, undefined);
+
+  const literal = `Here is the JSON example:\n\`\`\`json\n${output}\n\`\`\`\nEnd of example.`;
+  const plain = await artifactTurn({ response: () => literal });
+  assert.equal(plain.text, literal);
+  assert.equal(plain.slackCard, undefined);
+  const late = await artifactTurn({ response: () => output });
+  assert.equal(late.text, markdown);
+  assert.equal(late.slackCard, undefined);
+
+  const citedAnswer = `${markdown} [Source](https://example.com/status)`;
+  const cited = await artifactTurn({ prompt: rich, response: () => JSON.stringify({ ...JSON.parse(output), markdown: citedAnswer }) });
+  assert.equal(cited.text, citedAnswer);
+  assert.equal(cited.slackCard, undefined);
+
+  const malformed = '{"markdown":"On track.","pipaSlackReply":1,"card":';
+  const broken = await artifactTurn({ prompt: rich, response: () => malformed });
+  assert.equal(broken.text, "I couldn’t put an answer together. Please try again.");
+  assert.equal(broken.slackCard, undefined);
+  const example = '```json\n{"markdown":"On track.","card":\n```';
+  assert.equal((await artifactTurn({ prompt: rich, response: () => example })).text, example);
 });
 
 test("Slack artifact paths are stable per session and isolated between sessions", async () => {
@@ -1716,9 +1806,9 @@ test("artifact cleanup failure does not replace a completed turn", async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-async function artifactTurn({ baseUrl = "http://localhost:5555", contextEnvironment = { PIPA_MESSAGE_CHANNEL: "slack" }, response, sessionId = "ses_1" }) {
+async function artifactTurn({ baseUrl = "http://localhost:5555", contextEnvironment = { PIPA_MESSAGE_CHANNEL: "slack" }, response, sessionId = "ses_1", prompt = "do the work" }) {
   return createOpenCodeExecutor({ artifactRoot: os.tmpdir(), baseUrl, fetch: artifactFetch(response, sessionId), pollIntervalMs: 1 })
-    .runTurn({ prompt: "do the work", sessionId, workingDirectory: os.tmpdir(), contextEnvironment });
+    .runTurn({ prompt, sessionId, workingDirectory: os.tmpdir(), contextEnvironment });
 }
 
 function artifactFetch(response, sessionId = "ses_1") {

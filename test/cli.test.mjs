@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { acquireInstanceLock, isRunning, pipaPaths, readInstanceLock, stopInstance, writePrivateJson } from "../src/state.mjs";
 import { restartStatus } from "../src/restart.mjs";
 import { createRuntimeFixture, waitFor } from "./helpers/runtime-fixture.mjs";
+import { staleInstance } from "./helpers/stale-instance.mjs";
 
 const cli = fileURLToPath(new URL("../bin/pipa.mjs", import.meta.url));
 
@@ -84,7 +85,9 @@ test("restart requests rather than claims success and status survives the caller
     encoding: "utf8", env: { ...process.env, PIPA_HOME: home },
   });
   assert.match(invoke("--status").stdout, /No restart/u);
-  const requested = invoke("--channel", "C123", "--thread", "123.456");
+  assert.notEqual(invoke("--message", "124.567").status, 0);
+  assert.match(invoke("--channel", "C123", "--message", "invalid").stderr, /Invalid restart destination/u);
+  const requested = invoke("--channel", "C123", "--thread", "123.456", "--message", "124.567");
   assert.equal(requested.status, 0, requested.stderr);
   assert.match(requested.stdout, /Restart requested/u);
   assert.doesNotMatch(requested.stdout, /completed|success/iu);
@@ -93,7 +96,7 @@ test("restart requests rather than claims success and status survives the caller
   assert.match(status.stdout, /requested/u);
   assert.match(status.stdout, new RegExp(release.identity.generation, "u"));
   const saved = JSON.parse(await readFile(path.join(home, ".pipa", "restarts", `${release.identity.generation}.request.json`), "utf8"));
-  assert.deepEqual(saved.destination, { channelId: "C123", threadTs: "123.456" });
+  assert.deepEqual(saved.destination, { channelId: "C123", threadTs: "123.456", messageTs: "124.567" });
   assert.notEqual(invoke("--bogus").status, 0);
 });
 
@@ -210,6 +213,16 @@ for (const version of ["1.19.0", "2.0.29"]) for (const mode of ["ready", "unread
         && !(settled?.state === "unconfirmed" && settled.phase !== "acceptance");
     }, { timeoutMs: 8_000, label: "private CLI profile handoff/stop/lock/port/processes" });
   }, "Managed CLI profile cleanup");
+  if (mode === "ready") {
+    await writePrivateJson(paths.lock, staleInstance(process.pid));
+    const stop = spawnSync(process.execPath, [cli, "stop"], { cwd: runtime.workspace, env: environment, encoding: "utf8" });
+    assert.equal(stop.status, 0, stop.stderr);
+    assert.match(stop.stdout, /not running/u);
+    const restart = spawnSync(process.execPath, [cli, "restart"], { cwd: runtime.workspace, env: environment, encoding: "utf8" });
+    assert.equal(restart.status, 1);
+    assert.match(restart.stderr, /not running/u);
+    assert.equal(await restartStatus({ home }), null);
+  }
   original = runtime.spawn(process.execPath, [cli, "start"], { env: environment }).child;
   let output = "";
   for (const stream of [original.stdout, original.stderr]) stream.on("data", (chunk) => { output += chunk; });
@@ -261,6 +274,11 @@ for (const version of ["1.19.0", "2.0.29"]) for (const mode of ["ready", "unread
   const status = spawnSync(process.execPath, [cli, "restart", "--status"], { cwd: runtime.workspace, env: environment, encoding: "utf8" });
   assert.equal(JSON.parse(status.stdout).state, "completed");
   assert.equal(await readFile(paths.config, "utf8"), configBefore);
+  const stop = spawnSync(process.execPath, [cli, "stop"], { cwd: runtime.workspace, env: environment, encoding: "utf8" });
+  assert.equal(stop.status, 0, stop.stderr);
+  assert.match(stop.stdout, new RegExp(`Stop requested.*${replacement.pid}`, "u"));
+  await until(async () => !await readInstanceLock(paths.lock) && !isRunning(replacement.pid));
+  await assert.rejects(fetch(url, { signal: AbortSignal.timeout(1_000) }));
 });
 
 async function until(check, timeoutMs = 20_000) {
@@ -303,10 +321,11 @@ test("manifest exports the current existing-profile template without secrets or 
   const { home, paths } = await setup();
   const config = JSON.parse(await readFile(paths.config, "utf8"));
   await writePrivateJson(paths.config, { ...config, botName: "Chopper", defaultModel: { providerID: "openai", modelID: "a" }, managementSecret: "must-not-be-exported" });
-  await writePrivateJson(paths.manifest, { customCachedManifest: true });
+  const legacyManifest = path.join(paths.directory, "slack-manifest.json");
+  await writePrivateJson(legacyManifest, { customCachedManifest: true });
   await writePrivateJson(paths.sessions, { "slack:C123:1.0": "ses_saved" });
   await writePrivateJson(paths.routines, { version: 1, routines: [] });
-  const files = [paths.config, paths.manifest, paths.sessions, paths.routines];
+  const files = [paths.config, legacyManifest, paths.sessions, paths.routines];
   const before = await Promise.all(files.map((file) => readFile(file, "utf8")));
   const invoke = (...args) => spawnSync(process.execPath, [cli, "manifest", ...args], { encoding: "utf8", env: { ...process.env, PIPA_HOME: home } });
   const result = invoke();

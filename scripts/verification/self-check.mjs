@@ -6,7 +6,7 @@ import { access, readFile, rm } from "node:fs/promises";
 import { createRuntimeFixture, waitFor, FIXTURE_TEARDOWN_TIMEOUT_MS } from "../../test/helpers/runtime-fixture.mjs";
 import { assertTurnOutcome } from "../../test/helpers/opencode-contract.mjs";
 import { assertPin, compatibilityExit, selectGate, recordCase, finishCell, unobservedPlatforms, CELL_WORKER_TIMEOUT_MS, PINS, MODES, BETA_PINS, BETA_CASE_IDS } from "../test-opencode-matrix.mjs";
-import { observeRuntimeReadiness, observeNativeAdmissions, assertRestartRoutineAdmission, releaseCases, runCell, protectedToolCommand, recordSharedCase } from "./opencode-release-cases.mjs";
+import { waitForManagedReadiness, preserveStartupFailure, observeRuntimeReadiness, observeNativeAdmissions, assertRestartRoutineAdmission, releaseCases, runCell, protectedToolCommand, recordSharedCase } from "./opencode-release-cases.mjs";
 import { checkOpenCodeConnection } from "../../src/opencode.mjs";
 import { createWireFixture, loadWireFixture } from "../../test/helpers/opencode-contract.mjs";
 import { createProvider } from "./opencode-provider.mjs";
@@ -208,6 +208,53 @@ test("native readiness observer validates generation, auth and configured worksp
   } finally { await runtime.teardown(); }
 });
 
+test("Managed startup reuses the first successful readiness connection", async () => {
+  const connection = { major: 2, version: "2.2.5", headers: { authorization: "synthetic" } };
+  let observations = 0;
+  const result = await waitForManagedReadiness({ waitFor, exitCode: () => null, health: async () => {
+    assert.equal(++observations, 1);
+    return connection;
+  } });
+  assert.equal(result, connection);
+  assert.equal(observations, 1);
+});
+
+test("Managed readiness failure reports only the last safe stage and survives fallback failure", async () => {
+  let observations = 0;
+  let evidence;
+  const unsafe = "secret header /private/workspace";
+  const timeout = new Error(unsafe);
+  let primaryFailure;
+  await assert.rejects(waitForManagedReadiness({
+    waitFor: async (check, options) => {
+      assert.equal(options.timeoutMs, 30_000);
+      assert.equal(await check(), false);
+      assert.equal(await check(), false);
+      throw timeout;
+    },
+    exitCode: () => null,
+    health: async (onStage) => {
+      onStage(++observations === 1 ? "authenticated-workspace" : "authentication-required");
+      throw new Error(unsafe);
+    },
+    onFailure: (value) => { evidence = value; },
+  }), (error) => {
+    primaryFailure = error;
+    return error.cause === timeout;
+  });
+  assert.equal(evidence.stage, "authentication-required");
+  assert.equal(evidence.category, "error");
+  assert.ok(Number.isSafeInteger(evidence.elapsedMs) && evidence.elapsedMs >= 0);
+  assert.ok(!JSON.stringify(evidence).includes(unsafe));
+  const rows = [];
+  const row = await recordCase(rows, releaseCases.find((item) => item.id === "startup-readiness"), () =>
+    preserveStartupFailure(primaryFailure, async () => { throw new Error("fallback: " + unsafe); }));
+  assert.equal(row.status, "FAIL");
+  assert.match(row.observed, /^Managed readiness failed: stage=authentication-required category=error elapsedMs=\d+$/u);
+  assert.ok(!row.observed.includes(unsafe));
+  assert.equal(row.observed, primaryFailure.message);
+});
+
 const gateFixture = () => ({
   releaseQualified: false, cleanup: { status: "PASS" },
   cells: PINS.flatMap((engine) => MODES.map((mode) => ({ engine, mode, cleanup: { status: "PASS" },
@@ -320,7 +367,7 @@ test("required deterministic defects, missing cases/cells, diagnostics and empty
   for (const engine of PINS) for (const mode of MODES) for (const status of ["FAIL", "BLOCKED", "NOT_APPLICABLE"]) {
     const report = gateFixture();
     const cell = report.cells.find((cell) => cell.engine === engine && cell.mode === mode);
-    for (const id of ["exact-prompt-continuation", "crash-after-admission", "crash-during-approval", "crash-after-completion", ...(mode === "managed" ? ["managed-restart"] : ["socket-fixture-restart"]), ...(engine.startsWith("2.") ? ["definitions-command", "models-default", "models-switch", "models-variants", "models-reset"] : [])]) {
+    for (const id of ["exact-prompt-continuation", "crash-after-admission", "crash-after-completion", ...(mode === "managed" ? ["managed-restart"] : ["socket-fixture-restart"]), ...(engine.startsWith("2.") ? ["definitions-command", "models-default", "models-switch", "models-variants", "models-reset"] : [])]) {
       const row = cell.cases.find((row) => row.id === id);
       row.status = status;
       assert.equal(selectGate(report).exitCode, 1, `${engine} ${mode} ${id} ${status}`);

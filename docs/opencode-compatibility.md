@@ -1,16 +1,14 @@
 # OpenCode compatibility and operator transition
 
-This guide describes the dual-adapter candidate on `feat/opencode-v1-v2`.
-It is not a release-qualified upgrade recommendation. See the [native blocker follow-up](research/opencode-native-blockers-verification.md), [U7 evidence](research/opencode-u7-verification.md)
+This guide describes Pipa's dual-adapter support for OpenCode v1 and v2. The
+adapter code ships in the published stable line: `src/opencode-v1.mjs` and
+`src/opencode-v2.mjs` are on `main` and in every npm release since `0.6.0`.
+See the [native blocker follow-up](research/opencode-native-blockers-verification.md), [U7 evidence](research/opencode-u7-verification.md)
 and [testing procedure](pipa-testing.md) before choosing a deployment pin.
 
-For the metadata/docs-only `0.6.0` release, the owner accepted reusing beta.5
-native/live and daily-use evidence without new native/live/full-matrix runs;
-see the [specific evidence exception](../CONTRIBUTING.md#060-metadatadocs-only-release-decision)
-and [publisher notes](release-0.6.0.md). The general qualification gates below
-remain policy for future changes, not an additional run requirement for this
-release. This exception does not mark missing/failed observations as passed or
-make `releaseQualified` true. Publication remains pending.
+The gates below describe harness results and operator cutover evidence, not
+npm publication requirements. To publish a merged version, follow
+[Releases](../CONTRIBUTING.md#releases).
 
 ## Small-beta smoke
 
@@ -35,8 +33,10 @@ It still checks durable completion, changed PID/generation, readiness, follow-up
 and ownership. This is not proof of live Slack or detached-worker exit.
 
 The manual **OpenCode compatibility** workflow runs this smoke on Linux and macOS
-(12 cells total). Windows native harness runs are outside the current release
-scope, not a passing result. It does not run automatically on PRs. Select its
+(12 cells total) by default. Its optional `windows_readiness` input runs only
+Windows package and Managed 2.2.5 native smoke instead; see
+[dispatch instructions](../CONTRIBUTING.md#development). Windows remains outside
+the current release scope. No native runs happen automatically on PRs. Select its
 `full_qualification` input for the broad four-pin deterministic matrix with
 migration; locally use `npm run test:engines -- --migration`.
 The release platform gate requires Linux/macOS evidence, not Windows; all other
@@ -54,7 +54,7 @@ No smoke result authorizes a release, version bump, publish or production change
 | --- | --- | --- |
 | Linux | Smoke by default; broad matrix opt-in | Required; missing evidence blocks qualification |
 | macOS | Smoke by default; broad matrix opt-in | Required; missing evidence blocks qualification |
-| Windows | — (not run) | — (outside current native scope) |
+| Windows | Optional Managed 2.2.5 readiness only | — (outside current native scope) |
 
 This is a scope table, not a passing-results matrix. Windows unit/package checks
 can be run locally on Windows. Historical Windows failures, including the
@@ -67,7 +67,7 @@ remains false until the complete chosen scope is independently qualified.
 
 ## Versions and capabilities
 
-Pipa requires Node 22 or newer and automatically selects a native v1 or v2 HTTP
+Pipa requires Node 22.13 or newer and automatically selects a native v1 or v2 HTTP
 adapter. The candidate keeps `@opencode/client` pinned to **2.0.29** pending real
 qualification. Native qualification pins are **1.18.35, 1.19.0, 2.0.29 and 2.2.5**;
 **2.2.5** is the current v2 target and **2.0.29** is a historical comparison pin.
@@ -233,8 +233,9 @@ migration target is each pinned v1 release (**1.18.35 / 1.19.0**) to native
 ### Matched snapshots and rollback
 
 `PIPA_HOME` is the parent of `.pipa`, not `.pipa` itself. Preserve the complete
-stopped Pipa profile: config/manifest, `sessions.json`, `routines.json`, restart
-records and `opencode-recovery.json` when present. Keep credentials private.
+stopped Pipa profile: `config.json`, `sessions.json`, `routines.json`, restart
+records, and any legacy `slack-manifest.json` or `opencode-recovery.json`.
+Keep credentials private.
 Preserve OpenCode's actual database/storage plus database companions, credentials,
 configuration, definitions, plugins and their package sources from the same
 checkpoint. Include project-local `.opencode` definitions/configuration too.

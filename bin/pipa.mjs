@@ -9,11 +9,13 @@ import os from "node:os";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { stdin, stdout } from "node:process";
-import { acquireInstanceLock, createManifest, createManifestUrl, loadConfig, stopInstance } from "../src/state.mjs";
+import { acquireInstanceLock, createManifest, createManifestUrl, loadConfig, stopInstance, watchInstanceStop } from "../src/state.mjs";
 import { initializePipa, startPipa } from "../src/app.mjs";
 import { PipaRestartingError, startOpenCodeServer } from "../src/opencode.mjs";
 import { createRoutine, deleteRoutine, editRoutine, loadRoutineState, requestRoutineRun } from "../src/routines.mjs";
 import { requestRestart, restartStatus, startRestartWatcher, reportRestartReady, reportRestartFailure } from "../src/restart.mjs";
+import { dispatchBatch, readDispatchFile, startDispatchEndpoint } from "../src/dispatch.mjs";
+import { taskCli } from "../src/task-cli.mjs";
 
 const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 
@@ -28,10 +30,26 @@ async function main(argv = process.argv.slice(2), io = { input: stdin, output: s
   if (command === "stop") return stop(io);
   if (command === "restart") return restart(argv.slice(1), io);
   if (command === "routine") return routine(argv.slice(1), io);
+  if (command === "task") return taskCli(argv.slice(1), io, (url) => openUrl(url, true));
+  if (command === "dispatch") return dispatch(argv.slice(1), io);
   if (command === "manifest") return manifest(argv.slice(1), io);
-  const usage = "Usage: pipa init | pipa start | pipa stop | pipa restart [--status] | pipa routine | pipa manifest | pipa --version";
+  const usage = "Usage: pipa init | pipa start | pipa stop | pipa restart [--status] | pipa routine | pipa task | pipa dispatch | pipa manifest | pipa --version";
   if (command === "--help" || command === "-h") return io.output.write(`${usage}\n`);
   throw new Error(usage);
+}
+
+async function dispatch(argv, io) {
+  const usage = `Usage: pipa dispatch --file <tasks.json>
+Run an approved batch in parallel on the running local Pipa Socket profile.
+Provide a JSON array of at most 1 MiB, with prompt and channel (Slack ID) per task.
+Tasks run in the profile's working directory, like routines.
+Each result starts a new thread in its destination channel.
+The command returns a JSON outcome per task, in input order, after delivery.
+`;
+  if (!argv.length || (argv.length === 1 && ["--help", "-h"].includes(argv[0]))) return io.output.write(usage);
+  if (argv.length !== 2 || argv[0] !== "--file") throw new Error(usage.trim());
+  const outcomes = await dispatchBatch(await readDispatchFile(argv[1]));
+  io.output.write(`${JSON.stringify(outcomes, null, 2)}\n`);
 }
 
 async function manifest(argv, io) {
@@ -43,25 +61,28 @@ async function manifest(argv, io) {
 }
 
 async function restart(argv, io) {
+  const usage = "Usage: pipa restart [--status] [--channel <id> [--thread <ts>] [--message <ts>]]";
   if (argv.length === 1 && ["--help", "-h"].includes(argv[0])) {
-    io.output.write("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]\nRequest a detached restart, or inspect its latest durable outcome.\n");
+    io.output.write(`${usage}\nRequest a detached restart, or inspect its latest durable outcome.\n`);
     return;
   }
   if (argv[0] === "--status") {
-    if (argv.length !== 1) throw new Error("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]");
+    if (argv.length !== 1) throw new Error(usage);
     const status = await restartStatus();
     io.output.write(status ? `${JSON.stringify(status, null, 2)}\n` : "No restart requested.\n");
     return;
   }
   let channelId;
   let threadTs;
+  let messageTs;
   for (let index = 0; index < argv.length; index += 2) {
     if (argv[index] === "--channel" && argv[index + 1]) channelId = argv[index + 1];
     else if (argv[index] === "--thread" && argv[index + 1]) threadTs = argv[index + 1];
-    else throw new Error("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]");
+    else if (argv[index] === "--message" && argv[index + 1]) messageTs = argv[index + 1];
+    else throw new Error(usage);
   }
-  if (threadTs && !channelId) throw new Error("Usage: pipa restart [--status] [--channel <id> [--thread <ts>]]");
-  const request = await requestRestart({ destination: channelId ? { channelId, ...(threadTs ? { threadTs } : {}) } : undefined });
+  if ((threadTs || messageTs) && !channelId) throw new Error(usage);
+  const request = await requestRestart({ destination: channelId ? { channelId, threadTs, messageTs } : undefined });
   io.output.write(`Restart requested (${request.id}). Check \`pipa restart --status\` for the outcome.\n`);
 }
 
@@ -301,7 +322,7 @@ function cliError(message, code = "invalid_arguments") {
 
 async function stop(io) {
   const pid = await stopInstance();
-  io.output.write(pid ? `Pipa is stopping (PID ${pid}).\n` : "Pipa is not running.\n");
+  io.output.write(pid ? `Stop requested for Pipa (PID ${pid}). If it does not exit, use its original terminal or service manager.\n` : "Pipa is not running.\n");
 }
 
 async function init(io) {
@@ -369,7 +390,7 @@ async function confirm(prompt, output) {
   }
 }
 
-function openUrl(url) {
+function openUrl(url, waitForExit = false) {
   let command = "xdg-open";
   let args = [url];
   if (process.platform === "darwin") command = "open";
@@ -379,10 +400,17 @@ function openUrl(url) {
   }
   return new Promise((resolve, reject) => {
     const child = crossSpawn(command, args, { detached: true, stdio: "ignore" });
-    child.once("spawn", () => {
-      child.unref();
-      resolve();
-    });
+    if (waitForExit) {
+      child.once("exit", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error("Browser launcher failed."));
+      });
+    } else {
+      child.once("spawn", () => {
+        child.unref();
+        resolve();
+      });
+    }
     child.once("error", reject);
   });
 }
@@ -396,6 +424,7 @@ async function start(io) {
   const signal = Promise.withResolvers();
   const startup = new AbortController();
   let app;
+  let stopDispatch;
   let server;
   let watcher;
   let failure;
@@ -410,6 +439,7 @@ async function start(io) {
   };
   const stopWithSigint = () => stop("SIGINT");
   const stopWithSigterm = () => stop();
+  const unwatchStop = watchInstanceStop(releaseLock.identity, stopWithSigterm);
   const disconnected = () => {
     if (!ready) {
       failure ??= new Error("Restart readiness handoff disconnected before startup completed.");
@@ -428,6 +458,10 @@ async function start(io) {
     } else {
       io.output.write("Waiting for OpenCode... Ctrl+C to stop.\n");
       app = await startPipa({ config, signal: startup.signal });
+      stopDispatch = await startDispatchEndpoint(app.dispatch, releaseLock.identity.generation, undefined, app.task, {
+        list: async () => ({ tasks: await app.listTaskView(), interactions: await app.taskReview.list() }),
+        reply: app.taskReview.reply,
+      });
       io.output.write(app.server.owned
         ? `Pipa started a private OpenCode server at ${app.server.baseUrl}.\n`
         : `Pipa is using the configured OpenCode server at ${app.server.baseUrl}.\n`);
@@ -439,7 +473,11 @@ async function start(io) {
     if (!stopping) {
       watcher = startRestartWatcher({
         identity: releaseLock.identity,
-        shutdown: () => { stop("SIGTERM", new PipaRestartingError()); return finished.promise; },
+        shutdown: async (destination) => {
+          await app?.acknowledgeRestart(destination);
+          stop("SIGTERM", new PipaRestartingError());
+          return finished.promise;
+        },
         onError: () => process.stderr.write("Pipa could not inspect restart requests.\n"),
       });
       await reportRestartReady(releaseLock.identity);
@@ -456,9 +494,11 @@ async function start(io) {
     failure = error;
   } finally {
     watcher?.stop();
+    unwatchStop();
     try {
       stop();
-      if (app) await app.shutdown();
+      const shutdown = await Promise.allSettled([stopDispatch?.(), app?.shutdown()]);
+      for (const result of shutdown) if (result.status === "rejected") failure ??= result.reason;
       if (server) await server.wait();
     } catch (error) {
       failure ??= error;
@@ -480,7 +520,7 @@ main().catch(async (error) => {
   await reportRestartFailure();
   if (process.connected) process.disconnect();
   const message = error instanceof Error ? error.message : String(error);
-  if (process.argv.includes("--json")) process.stdout.write(`${JSON.stringify({ ok: false, error: { code: error?.code ?? "routine_error", message } })}\n`);
+  if (process.argv.includes("--json")) process.stdout.write(`${JSON.stringify({ ok: false, error: { code: error?.code ?? (process.argv[2] === "task" ? "task_error" : "routine_error"), message } })}\n`);
   else process.stderr.write(`Pipa failed: ${message}\n`);
   process.exitCode = 1;
 });

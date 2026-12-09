@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { staleInstance } from "./helpers/stale-instance.mjs";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, readFile, stat, writeFile } from "node:fs/promises";
@@ -26,7 +27,7 @@ test("concurrent requests join one immutable generation attempt", async (t) => {
 
 test("worker launch failure leaves original alive and saves a safe failure", async (t) => {
   const { home, release } = await fixture(t);
-  await requestRestart({ home });
+  await requestRestart({ home, destination: { channelId: "C123", threadTs: "123.456", messageTs: "124.567" } });
   let stopped = false;
   const watcher = startRestartWatcher({ home, identity: release.identity,
     shutdown: async () => { stopped = true; },
@@ -78,8 +79,8 @@ test("replacement readiness requires worker acceptance before detachment", async
 
 test("real watcher/worker chain orders cleanup, process clearance and detached readiness", async (t) => {
   const { home, release } = await fixture(t);
-  const request = await requestRestart({ home, destination: { channelId: "C123", threadTs: "123.456" } });
-  assert.deepEqual(request.destination, { channelId: "C123", threadTs: "123.456" });
+  const request = await requestRestart({ home, destination: { channelId: "C123", threadTs: "123.456", messageTs: "124.567" } });
+  assert.deepEqual(request.destination, { channelId: "C123", threadTs: "123.456", messageTs: "124.567" });
   const [worker, workerPeer] = peers();
   const [replacement, replacementPeer] = peers();
   replacement.pid = 4242;
@@ -90,7 +91,9 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
   const environment = { PATH: "test", COMPOSIO_API_KEY: "integration-secret", OPENCODE_CONFIG: "private-config", PIPA_SLACK_BOT_TOKEN: "secret", Slack_Client_Secret: "secret", PIPA_HOME: "wrong",
     PIPA_RESTART_CHANNEL_ID: "COLD", PIPA_RESTART_THREAD_TS: "999.999" };
   const watcher = startRestartWatcher({ home, identity: release.identity, environment, limits,
-    shutdown: async () => {
+    shutdown: async (destination) => {
+      assert.deepEqual(destination, request.destination);
+      assert.equal((await restartStatus({ home })).phase, "cleanup");
       events.push("cleanup");
       await release();
       setTimeout(() => { originalRunning = false; events.push("original-exit"); }, 8);
@@ -115,6 +118,7 @@ test("real watcher/worker chain orders cleanup, process clearance and detached r
           assert.equal(options.env.PIPA_HOME, home);
           assert.equal(options.env.PIPA_RESTART_CHANNEL_ID, "C123");
           assert.equal(options.env.PIPA_RESTART_THREAD_TS, "123.456");
+          assert.equal(options.env.PIPA_RESTART_MESSAGE_TS, undefined);
           assert.equal(options.env.PIPA_SLACK_BOT_TOKEN, undefined);
           assert.equal(options.env.Slack_Client_Secret, undefined);
           assert.equal(options.env.COMPOSIO_API_KEY, "integration-secret");
@@ -195,10 +199,12 @@ for (const failure of ["error", "exit", "timeout", "late-armed", "late-error"]) 
 for (const failure of ["cleanup", "cleanup-timeout", "lock", "process", "identity", "spawn", "exit", "error", "ready-timeout", "wrong-ready", "startup-failed"]) {
   test(`${failure} never reports success or deletes a conflicting lock`, async (t) => {
     const { home, release } = await fixture(t);
-    const request = await requestRestart({ home });
+    const request = await requestRestart({ home, destination: { channelId: "C123", threadTs: "123.456", messageTs: "124.567" } });
     const [worker, workerPeer] = peers();
     const [replacement, replacementPeer] = peers();
     replacement.pid = 4242;
+    const accepted = [];
+    replacementPeer.on("message", (message) => { if (message.type === "accepted") accepted.push(message); });
     let finished;
     let launches = 0;
     const watcher = startRestartWatcher({ home, identity: release.identity, limits,
@@ -229,6 +235,7 @@ for (const failure of ["cleanup", "cleanup-timeout", "lock", "process", "identit
     await finished;
     const status = await restartStatus({ home });
     assert.equal(status.state, "failed");
+    assert.deepEqual(accepted, [], "a failed replacement cannot post the ready reply");
     assert.doesNotMatch(JSON.stringify(status), /secret/);
     if (failure === "exit") assert.match(status.error, /Child exited/);
     if (failure === "ready-timeout") assert.match(status.error, /handoff timed out/);
@@ -241,10 +248,13 @@ for (const failure of ["cleanup", "cleanup-timeout", "lock", "process", "identit
   });
 }
 
-test("numeric legacy locks remain stoppable but cannot request cooperative restart", async (t) => {
+test("legacy live PID and stale reused PID cannot request restart", async (t) => {
   const { home } = await fixture(t);
   await writeFile(pipaPaths(home).lock, String(process.pid));
-  await assert.rejects(requestRestart({ home }), /manual stop\/start/);
+  await assert.rejects(requestRestart({ home }), /Cannot verify Pipa instance ownership/u);
+  await writePrivateJson(pipaPaths(home).lock, staleInstance(process.pid));
+  await assert.rejects(requestRestart({ home }), /not running/u);
+  assert.equal(await restartStatus({ home }), null);
 });
 
 test("independent concurrent watchers atomically accept only once", async (t) => {

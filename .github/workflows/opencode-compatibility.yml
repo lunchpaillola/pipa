@@ -7,17 +7,22 @@ on:
         description: Collect the broad deterministic matrix and migration (not release certification)
         type: boolean
         default: false
+      windows_readiness:
+        description: Run Windows-only package and native Managed 2.2.5 readiness (instead of Linux/macOS)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   engines:
+    if: ${{ !inputs.windows_readiness }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        # Windows native harness is outside the current release scope; unit/package CI remains.
+        # Windows readiness is opt-in and outside the current release scope.
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
@@ -40,3 +45,21 @@ jobs:
           path: |
             beta-smoke.json
             opencode-compatibility.json
+
+  windows-readiness:
+    if: ${{ inputs.windows_readiness }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: install
+        run: npm ci
+      - run: npm run test:pack
+      - name: Verify native Managed startup, restart and stop
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:beta -- --pins=2.2.5 --modes=managed

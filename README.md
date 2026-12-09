@@ -40,10 +40,12 @@ Pipa is free and open source. [Pipa for Teams](https://www.usepipa.com/teams?utm
 
 ## Quickstart
 
-**Runs on** macOS, Linux, and Windows. **Requires** Node.js 22 or newer, [OpenCode](https://opencode.ai) installed and authenticated, and a Slack workspace where you can create an app.
+**Runs on** macOS, Linux, and Windows. **Requires** Node.js 22.13 or newer, [OpenCode](https://opencode.ai) installed and authenticated, and a Slack workspace where you can create an app.
+
+Use a supported Node LTS release. Node 23.0–23.3 require the experimental SQLite flag for shared tasks; upgrade to a supported LTS instead.
 
 ```sh
-npm install --global @usepipa/pipa@0.6.0
+npm install --global @usepipa/pipa@latest
 pipa init
 pipa start
 ```
@@ -68,7 +70,7 @@ the steps and ask me before making changes, and back up the profile first.
 
 Pipa automatically detects OpenCode v1 or v2 and selects its native adapter. There is no manual Pipa migration command. OpenCode owns its data/schema upgrades; installing Pipa does not install or upgrade OpenCode.
 
-Unversioned installs use npm's `latest` tag; `@beta` selects the beta channel. Before upgrading, stop/drain Pipa and back up its profile. Keep your current OpenCode version initially. Do not rerun `pipa init` or start a second listener. Read the [release notes](docs/release-0.6.0.md) for limits and rollback steps.
+Unversioned installs use npm's `latest` tag; `@beta` selects the beta channel. Before upgrading, stop/drain Pipa and back up its profile. Keep your current OpenCode version initially. Do not rerun `pipa init` or start a second listener. Read the [release notes](https://github.com/lunchpaillola/pipa/releases) for limits and rollback steps.
 
 ## Security model
 
@@ -89,7 +91,7 @@ Socket Mode connects Pipa to Slack through an outbound connection. You do not ne
 1. Install Pipa:
 
 ```sh
-npm install --global @usepipa/pipa@0.6.0
+npm install --global @usepipa/pipa@latest
 ```
 
 2. From the folder where you want Pipa to work, run:
@@ -109,6 +111,10 @@ pipa start
 Keep `pipa start` running. Invite Pipa to an allowed channel and mention it. Replies in that thread continue the same session without another mention. Different threads work independently.
 
 On OpenCode v2, replies steer ongoing work, and background results can return to the thread. V1 interrupts the current turn when a new message arrives. Replies missed during a disconnect or restart are not recovered. After restart, send another message in the thread to resume background forwarding. Failed Slack deliveries are not replayed.
+
+Start a Slack request with `Rich reply:` after mentioning Pipa (for example, `@Pipa Rich reply: show the support backlog trend`). Pipa can compose a native Slack card with text, sections, key fields, a table, or charts. If the card cannot render, Pipa sends the Markdown answer instead. Other replies still use Markdown.
+
+Try `@Pipa Rich reply: give me a delivery dashboard with weekly hours, where the time went, and where we’re over budget` or `@Pipa Rich reply: compare our launch options and recommend what to do next`. Pipa chooses the layout; neither request needs a template.
 
 Pipa sends only your current request, attachments/full links, and Slack channel/thread identity to OpenCode. It does not automatically fetch or inject earlier Slack messages, even for a new or replacement session. Existing OpenCode sessions retain their own conversation history. When earlier context is needed, the agent can explicitly read the Slack thread using its available Slack tools; old messages are context, not fresh permission to act.
 
@@ -248,12 +254,12 @@ The picker shows up to 100 matches; narrow your search for more. A listed model 
 
 **An npm upgrade does not update your Slack app, register commands, or grant scopes.** Mentions and thread replies still work without the model command. Do not rerun `pipa init` or replace credentials to add it.
 
-After verified publication, stop/drain Pipa and privately back up its profile before upgrading to `0.6.0`. Keep the current OpenCode version and use the same `PIPA_HOME` as your existing installation (leave it unset for the default `~/.pipa` profile):
+Before upgrading, stop/drain Pipa and privately back up its profile. Keep the current OpenCode version and use the same `PIPA_HOME` as your existing installation (leave it unset for the default `~/.pipa` profile):
 
 ```sh
-npm install --global @usepipa/pipa@0.6.0
+npm install --global @usepipa/pipa@latest
 pipa --version
-pipa manifest > "$HOME/pipa-slack-manifest-0.6.0.json"
+pipa manifest > "$HOME/pipa-slack-manifest-backup.json"
 ```
 
 `pipa manifest` prints a local template without tokens. It does not change your profile or contact Slack. It is not an export of your app's current Slack settings.
@@ -271,9 +277,80 @@ Wait for readiness, then try the registered model command. The absence of a star
 
 To try an unpublished branch, follow the isolated test-app steps in [CONTRIBUTING.md](CONTRIBUTING.md). Never start a second Socket listener with a running installation's credentials.
 
+### Open the local task list
+
+With your local Socket profile already running, use `pipa task open` on the same
+computer. Pipa opens a private task watchtower with task details, comments,
+completed history and live, eligible OpenCode permissions, questions and forms.
+The watchtower updates automatically. Use the task CLI to add, edit, reorder,
+comment on and claim tasks. This view does not launch agents or dispatch work.
+
+The view is served by the running profile on `127.0.0.1` and stops with it.
+If the browser cannot open automatically, the command prints a private local
+link; do not share it. The browser view fits phone-sized screens, but another
+phone or computer cannot reach your host's loopback address. Remote access
+to this private owner view is not provided. Opening the private link
+clears it from the address bar. The tab keeps its access through reloads
+without a browser cookie. The link and access expire when the profile stops.
+
+### Open the task watchtower on another device
+
+With the Socket profile already running, explicitly enable task sharing:
+
+```sh
+pipa task share --public
+```
+
+The command prints an OpenTunnel HTTPS URL. Open that URL on your phone or
+another browser to use the same task watchtower, including its supported
+permission, question and form replies. No additional login or pairing is needed.
+
+Keep the URL private: anyone who has it can view tasks and perform eligible
+task actions while sharing is active. Keep the command running and press Ctrl+C
+to stop sharing. No tunnel starts by default. Sharing forwards only a separate
+task UI listener, never the local owner listener, dispatch or OpenCode service.
+Stopping cannot retract information already viewed or reverse accepted actions.
+
+### Dispatch tasks in parallel
+
+Ask your bot to dispatch the approved tasks and specify where the results should
+go. The agent calls `pipa dispatch --file tasks.json` on the Pipa host, using the
+running local Socket profile. The batch file can be up to 1 MiB. Each task
+is a standalone prompt and Slack channel:
+
+```json
+[
+  {"channel":"C123","prompt":"Check the release notes"},
+  {"channel":"C456","prompt":"Draft a test checklist"}
+]
+```
+
+Each task starts its own OpenCode session in the profile's working directory,
+just like a routine. Each result starts a new thread in the chosen channel;
+later OpenCode v2 responses go to that thread, and replies continue the session.
+Approvals or forms needed before the first result appear in the destination channel.
+Once the result thread opens, new approvals and forms go there.
+The command returns per-task outcomes and
+any result links after the batch finishes; a
+delivery failure does not retry execution. Access to the local profile grants
+the same local OpenCode authority as running a routine.
+
+You can still send a manual batch in Slack using a bot mention and inline code or
+a code block. The manual command uses the profile's working directory:
+
+```text
+@Pipa dispatch: [{"channel":"C123","prompt":"Check the release notes"},{"channel":"C456","prompt":"Draft a test checklist"}]
+```
+
+As with routines, a configured channel allowlist restricts destinations; an
+empty list adds no filter. Slack applies the bot's normal posting permissions
+when Pipa delivers the result. Reply to a result to continue the session,
+mentioning the bot again if mention-only mode is enabled.
+
 ### Routines
 
 Routines run scheduled work and send results to a channel or existing thread. Replies continue that session. Routines use the profile's directory, tools, permissions, and allowlists.
+On OpenCode v2, later responses arrive in the same result thread without a Slack reply while the thread is still linked to that run's session.
 
 Preview agent-assisted changes, check the JSON, and confirm before saving:
 
@@ -318,13 +395,39 @@ pipa restart --status
 
 Anyone allowed by Slack user and channel controls can request a restart. There is no separate approval. **Requested does not mean completed.** Check status; if failed or unconfirmed, inspect the reported phase and running instance before starting another process.
 
-The replacement runs in the background. Use `pipa stop` to stop it. A Slack restart posts to the same thread when ready. Pipa never stops an attached OpenCode server. On Windows, `pipa stop` forcibly stops owned processes and can interrupt work; use `pipa restart` for a cooperative restart.
+The replacement runs in the background. Use `pipa stop` to request shutdown. In Socket Mode, Pipa tries to acknowledge the Slack request with ✅ as the restart begins. The restart continues if the reaction fails or times out. The replacement posts in the same Slack thread when it is ready. Managed Mode does not connect to Slack. Pipa never stops an attached OpenCode server. If Pipa does not respond to a stop request, use the terminal or service manager that launched it.
+
+`pipa start` recovers a confirmed stale instance lock automatically. If Pipa cannot verify ownership (including older locks that only identify a live PID), it leaves the lock alone. Pause automatic launchers and verify that no Pipa instance is running for that profile before moving `pipa.lock` or `pipa.lock.recovering` aside. Do not signal a process just because its PID appears in the lock.
+
+Keep each Pipa profile on one host and in one PID namespace. Stop Pipa and pause its automatic launchers before upgrading or rolling back; don't run two versions against the same profile. On macOS, process start times have one-second precision, so a PID reused within the same second may still block startup; `pipa stop` won't signal that PID.
 
 Do not chain `pipa stop` and `pipa start` inside an agent turn: stopping owned OpenCode kills that turn. OpenCode's `/instance/dispose` does not restart the server.
 
 Use the running profile's `PIPA_HOME` (the parent of `.pipa`) for all commands. An attached server's agent needs that environment and command access to the Pipa host. Older running versions need one manual stop/start after upgrading.
 
 ## Commands
+
+### Shared tasks (Socket profiles)
+
+`pipa task` reads and updates the running profile's private task list. Capturing an idea puts it in Inbox; add `--status Ready` when the work is approved for pickup.
+
+```sh
+pipa task add --title "Review onboarding feedback" --status Ready
+pipa task list
+pipa task list --done --limit 25 --offset 0   # recent completions; next page: offset 25
+pipa task claim         # next Ready task; use `claim 42` for a particular ID
+pipa task comment 42 --text "Summarized the three repeated questions."
+pipa task edit 42 --status Review
+pipa task show 42
+```
+
+Use the ID returned by `add`, not the row number. `edit ID --position 1` moves a Ready task to the front. `edit ID --clear-result-links` removes all result links. Claiming removes it from Ready order without launching an agent. To request a revision, comment on the task and mark it Ready again; its history stays with it. The list does not create a routine, retry interrupted work or restart Pipa.
+
+Plain `list` still returns every task. `list --done` returns only completed tasks, newest actual completion first, with a default page of 50 and a maximum of 100. Pagination uses a zero-based offset; refresh the first page when tasks change.
+
+On the first successful task operation after upgrade, Pipa transactionally imports the profile's existing `tasks.json` into private `tasks.sqlite`. The original JSON is kept unchanged as a pre-migration snapshot and is not updated thereafter. Back up the SQLite database with Pipa stopped before recovery or downgrade; the old JSON does not contain later task changes. A failed import leaves the original snapshot intact and can be retried after its cause is corrected. Do not remove the database to retry an ordinary task failure.
+
+When a Pipa agent runs a task command, it uses its supplied run reference so the task records its OpenCode session. A manual CLI claim is attributed to the profile owner. This is provenance within a trusted local profile, not isolation between processes running as the same user.
 
 ```text
 pipa init       Configure Slack and the local working directory
@@ -333,6 +436,7 @@ pipa stop       Stop the running local Pipa process
 pipa restart [--channel <id> [--thread <ts>]]  Request a restart
 pipa restart --status  Check the latest restart
 pipa routine    Create and manage local scheduled routines
+pipa task       Capture, order, claim and update shared tasks
 pipa manifest   Print the current local Slack manifest template for an existing profile
 pipa --version  Print the installed version
 ```

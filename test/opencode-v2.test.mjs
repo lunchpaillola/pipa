@@ -195,6 +195,240 @@ test("native events deliver initial and later background responses after admissi
   assert.equal(f.requests.find((r) => r.path.endsWith("/prompt")).body.text, "exact prompt");
 });
 
+test("a result waiter receives the first native response and the follower delivers only later responses", async (t) => {
+  const f = await fixture(t);
+  const later = [];
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    onResponse: async (text) => later.push(text),
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  f.reply("ses_one", "msg_first", "First result");
+  f.reply("ses_one", "msg_later", "Later update");
+  assert.equal(await first, "First result");
+  await until(() => later.length === 1);
+  assert.deepEqual(later, ["Later update"]);
+  assert.equal(f.requests.filter((request) => request.path.endsWith("/prompt")).length, 1);
+});
+
+test("routine follows native responses but retires old controls until Slack continues the session", async (t) => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let hold = false, lookup = false;
+  const permission = { id: "per_routine_initial", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  const form = { id: "frm_routine_later", sessionID: "ses_one", title: "Continue?", fields: [{ key: "ok", type: "string" }] };
+  const f = await fixture(t, { onRequest: async ({ url, json }) => {
+    if (hold && url.pathname === "/api/session/ses_one/permission") {
+      lookup = true;
+      await release.promise;
+      json({ data: [permission] });
+      return true;
+    }
+  } });
+  const initial = [], resumed = [], responses = [];
+  const onResponse = async (text, id) => responses.push([text, id]);
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    initialInteractionsOnly: true,
+    onInteraction: async (item) => { initial.push(item); return { type: "cancelled" }; },
+    onResponse,
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => initial.length);
+  hold = true;
+  const oldCard = initial[0].submit({ type: "reject" });
+  await until(() => lookup);
+  f.reply("ses_one", "msg_routine_first", "First routine result");
+  assert.equal(await first, "First routine result");
+  hold = false;
+  release.resolve();
+  assert.equal(await oldCard, false);
+  await initial[0].settled;
+  f.forms.push(form);
+  f.globalEvent("form.created", { form });
+  f.reply("ses_one", "msg_routine_later", "Later native result");
+  f.reply("ses_one", "msg_routine_later", "Later native result");
+  f.reply("ses_one", "msg_routine_end", "Last native result");
+  await until(() => responses.length === 2);
+  assert.deepEqual(responses, [["Later native result", "msg_routine_later"], ["Last native result", "msg_routine_end"]]);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/prompt")).length, 1);
+  assert.ok(!f.requests.some((r) => r.path.endsWith("/per_routine_initial/reply")));
+  await f.adapter.execute(f.input("ses_one", {
+    prompt: "Slack follows up",
+    onInteraction: async (item) => { resumed.push(item.request.id); return { type: "cancelled" }; },
+    onResponse,
+  }));
+  await until(() => resumed.length === 2);
+  assert.equal(initial.length, 1);
+  assert.deepEqual(resumed.sort(), [form.id, permission.id]);
+});
+
+for (const boundary of ["form cancellation", "permission rejection", "interrupt"]) test(`routine control expiration prevents old ${boundary} side effects`, async (t) => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const form = { id: "frm_expiring", sessionID: "ses_one", title: "Continue?", fields: [{ key: "ok", type: "string" }] };
+  const permission = { id: "per_expiring", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  const usePermission = boundary === "permission rejection";
+  let held = false, card;
+  const f = await fixture(t, { onRequest: async ({ req, res, url, json }) => {
+    const matching = boundary === "interrupt" ? url.pathname.endsWith("/interrupt")
+      : usePermission ? url.pathname.endsWith("/per_expiring/reply")
+      : req.method === "DELETE" && url.pathname.endsWith("/frm_expiring");
+    if (!matching) return;
+    held = true;
+    await release.promise;
+    if (usePermission) f.permissions.splice(f.permissions.indexOf(permission), 1);
+    else if (boundary === "form cancellation") f.forms.splice(f.forms.indexOf(form), 1);
+    if (boundary === "interrupt") json({});
+    else { res.writeHead(204); res.end(); }
+    return true;
+  } });
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true, initialInteractionsOnly: true, onResponse() {},
+    onInteraction: async (item) => { card = item; return { type: "cancelled" }; },
+  }));
+  await until(() => f.requests.some((r) => r.path.endsWith("/prompt")));
+  if (usePermission) {
+    f.permissions.push(permission);
+    f.globalEvent("permission.asked", permission);
+  } else {
+    f.forms.push(form);
+    f.globalEvent("form.created", { form });
+  }
+  await until(() => card);
+  let expired = false;
+  void card.settled.then(() => { expired = true; });
+  const submission = card.submit({ type: usePermission ? "reject" : "stop" });
+  await until(() => held);
+  f.reply("ses_one", "msg_expiring_first", "First routine result");
+  assert.equal(await first, "First routine result");
+  assert.equal(expired, true, "the routine card must expire before the held native acknowledgement");
+  let nextResult;
+  const next = f.adapter.execute(f.input("ses_one", {
+    prompt: "Continue Slack session", waitForFirstResponse: true, onResponse() {},
+    onInteraction: async () => ({ type: "cancelled" }),
+  })).then((result) => { nextResult = result; return result; });
+  await until(() => f.requests.filter((r) => r.path.endsWith("/prompt")).length === 2);
+  release.resolve();
+  await submission;
+  await new Promise(setImmediate);
+  assert.equal(nextResult, undefined);
+  if (boundary !== "interrupt") assert.ok(!f.requests.some((r) => r.path.endsWith("/interrupt")));
+  f.reply("ses_one", "msg_expiring_next", "Continued result");
+  assert.equal(await next, "Continued result");
+});
+
+test("cancelled routine attachment clears its waiter before observer retirement", async (t) => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let held = false;
+  const f = await fixture(t, { onRequest: async ({ url, json }) => {
+    if (!held && url.pathname === "/api/session/ses_attaching") {
+      held = true;
+      await release.promise;
+      json({ data: { id: "ses_attaching", projectID: "proj_native", cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 1, updated: 2 }, location: { directory: process.cwd() }, model: { providerID: "native", id: "existing" } } });
+      return true;
+    }
+  } });
+  const controller = new AbortController();
+  const run = f.adapter.execute(f.input("ses_attaching", {
+    controller, waitForFirstResponse: true, initialInteractionsOnly: true,
+    onResponse() {}, onInteraction: async () => ({ type: "cancelled" }),
+  }));
+  const cancelled = assert.rejects(run, /cancel attachment/u);
+  await until(() => held);
+  controller.abort(new Error("cancel attachment"));
+  await cancelled;
+  await f.adapter.retireRoutineObserver("ses_attaching");
+  release.resolve();
+  // Reattaching should perform a fresh lookup; the cancelled waiter must not still own its observer.
+  await f.adapter.execute(f.input("ses_attaching", { onResponse() {}, onInteraction: async () => ({ type: "cancelled" }) }));
+  assert.equal(f.requests.filter((r) => r.path === "/api/session/ses_attaching").length, 3);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/prompt")).length, 1);
+});
+
+test("retiring a replaced routine observer stops local reads without interrupting native sessions", async (t) => {
+  const f = await fixture(t);
+  const replies = [];
+  const follow = (id) => ({ onResponse: async (text) => replies.push([id, text]), onInteraction: async () => ({ type: "cancelled" }) });
+  async function finishRoutine(id) {
+    const first = f.adapter.execute(f.input(id, {
+      ...follow(id), waitForFirstResponse: true, initialInteractionsOnly: true,
+    }));
+    await until(() => f.requests.some((request) => request.path === `/api/session/${id}/prompt`));
+    f.reply(id, `msg_first_${id}`, "First result");
+    assert.equal(await first, "First result");
+  }
+  await finishRoutine("ses_old");
+  await finishRoutine("ses_new");
+  await finishRoutine("ses_continued");
+  await f.adapter.execute(f.input("ses_continued", follow("ses_continued")));
+  await f.adapter.retireRoutineObserver("ses_old");
+  await f.adapter.retireRoutineObserver("ses_continued");
+  f.reply("ses_old", "msg_old_late", "Obsolete output");
+  f.reply("ses_new", "msg_new_late", "Current output");
+  f.reply("ses_continued", "msg_continued_late", "Human continuation");
+  await until(() => replies.length >= 2);
+  assert.deepEqual(replies.sort(), [["ses_continued", "Human continuation"], ["ses_new", "Current output"]]);
+  assert.ok(!f.requests.some((request) => request.path.endsWith("/msg_old_late")));
+  assert.ok(!f.requests.some((request) => request.path.endsWith("/interrupt")));
+});
+
+test("retiring a routine with a cancelled queued card does not wait for another session or release the next card early", async (t) => {
+  const f = await fixture(t);
+  const registry = createPendingInteractions();
+  const cards = [];
+  const thread = { id: "slack:C1:1.0", adapter: { webClient: { chat: {
+    async postMessage(card) { cards.push(card); return { ts: `${cards.length}.0` }; },
+    async update() {}, async delete() {},
+  } } } };
+  const signal = new AbortController().signal;
+  const standalone = (id) => registry.onInteraction({ thread }, {
+    type: "permission", sessionId: id, request: { id, action: "read" }, signal, submit: async () => {},
+  });
+  const answer = (card) => {
+    const action = card.blocks.flatMap((block) => block.elements ?? []).find((element) => element.action_id?.startsWith("pipa_permission_once_"));
+    return registry.onAction({ actionId: action.action_id, value: action.value, threadId: thread.id, user: { userId: "U1" } });
+  };
+  try {
+    const ordinary = standalone("ordinary");
+    await until(() => cards.length === 1);
+    let queued = false;
+    const first = f.adapter.execute(f.input("ses_old_routine", {
+      waitForFirstResponse: true, initialInteractionsOnly: true, onResponse() {},
+      onInteraction: (interaction) => {
+        const handler = registry.onInteraction({ thread }, interaction);
+        queued = true;
+        return handler;
+      },
+    }));
+    await until(() => f.requests.some((request) => request.path === "/api/session/ses_old_routine/prompt"));
+    const permission = { id: "per_queued_routine", sessionID: "ses_old_routine", action: "bash", resources: ["pwd"] };
+    f.permissions.push(permission);
+    f.globalEvent("permission.asked", permission);
+    await until(() => queued);
+    const following = standalone("following");
+    f.reply("ses_old_routine", "msg_old_routine", "First result");
+    assert.equal(await first, "First result");
+    let retired = false;
+    const retirement = f.adapter.retireRoutineObserver("ses_old_routine").then(() => { retired = true; });
+    await new Promise(setImmediate);
+    assert.equal(retired, true, "retirement must not wait for the unrelated first card");
+    assert.equal(cards.length, 1, "the following card still waits for the ordinary card");
+    await answer(cards[0]);
+    await ordinary;
+    await until(() => cards.length === 2);
+    await answer(cards[1]);
+    await following;
+    await retirement;
+    assert.ok(!f.requests.some((request) => request.path.endsWith("/per_queued_routine/reply")));
+  } finally {
+    await registry.close();
+  }
+});
+
 test("native session creation accepts returned identity without a directory-spelling veto", async (t) => {
   const f = await fixture(t, { onRequest: ({ req, url, json }) => {
     if (url.pathname !== "/api/session" || req.method !== "POST") return;
@@ -972,6 +1206,91 @@ test("explicit permission rejection completes headless caller without a native i
   assert.equal(f.requests.filter((r) => r.path.endsWith("/per_reject/reply")).length, 1);
 });
 
+test("explicit permission rejection settles a background turn without a native idle", async (t) => {
+  const f = await fixture(t);
+  let interaction;
+  const responses = [];
+  await f.adapter.execute(f.input("ses_one", {
+    onInteraction: async (item) => { interaction = item; return { type: "cancelled" }; },
+    onResponse: async (text) => { responses.push(text); },
+  }));
+  const permission = { id: "per_background_reject", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => interaction);
+  await interaction.submit({ type: "reject" });
+  await until(() => responses.length);
+  assert.deepEqual(responses, ["Stopped after a permission was rejected."]);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/per_background_reject/reply")).length, 1);
+});
+
+test("dispatch permission rejection returns once and keeps the later-response follower", async (t) => {
+  const f = await fixture(t);
+  const responses = [];
+  let interaction;
+  const first = f.adapter.execute(f.input("ses_one", {
+    waitForFirstResponse: true,
+    onInteraction: async (item) => { interaction = item; return { type: "cancelled" }; },
+    onResponse: async (text) => { responses.push(text); },
+  }));
+  await until(() => f.requests.some((request) => request.path.endsWith("/prompt")));
+  const permission = { id: "per_dispatch_reject", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => interaction);
+  await interaction.submit({ type: "reject" });
+  assert.equal(await first, "Stopped after a permission was rejected.");
+  f.reply("ses_one", "msg_later", "Later update");
+  await until(() => responses.includes("Later update"));
+  assert.deepEqual(responses, ["Later update"]);
+});
+
+test("dispatch rechecks responder authorization after native pending lookup", async (t) => {
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let hold = false, checked = false, allowed = true, interaction;
+  const permission = { id: "per_dispatch_guard", sessionID: "ses_one", action: "bash", resources: ["pwd"] };
+  const f = await fixture(t, { onRequest: async ({ url, json }) => {
+    if (hold && url.pathname === "/api/session/ses_one/permission") {
+      checked = true;
+      await release.promise;
+      json({ data: [permission] });
+      return true;
+    }
+  } });
+  await f.adapter.execute(f.input("ses_one", {
+    onInteraction: async (item) => { interaction = item; return { type: "cancelled" }; },
+    onResponse() {},
+  }));
+  f.permissions.push(permission);
+  f.globalEvent("permission.asked", permission);
+  await until(() => interaction);
+  hold = true;
+  const submission = interaction.submit({ type: "reply", reply: "once" }, () => allowed);
+  await until(() => checked);
+  allowed = hold = false;
+  release.resolve();
+  assert.equal(await submission, false);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/per_dispatch_guard/reply")).length, 0);
+  allowed = true;
+  await interaction.submit({ type: "reply", reply: "once" }, () => allowed);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/per_dispatch_guard/reply")).length, 1);
+});
+
+test("question dismissal interrupts and settles a background turn without a reply", async (t) => {
+  const f = await fixture(t);
+  const responses = [];
+  const form = { id: "frm_background_stop", sessionID: "ses_one", title: "Continue?", fields: [{ key: "q0", type: "string" }] };
+  f.forms.push(form);
+  await f.adapter.execute(f.input("ses_one", {
+    onInteraction: async () => ({ type: "stop" }),
+    onResponse: async (text) => { responses.push(text); },
+  }));
+  await until(() => responses.length);
+  assert.deepEqual(responses, [""]);
+  assert.equal(f.requests.filter((r) => r.path.endsWith("/interrupt")).length, 1);
+});
+
 test("question dismissal interrupts natively and settles without idle", async (t) => {
   const f = await fixture(t);
   f.forms.push({ id: "frm_stop", sessionID: "ses_one", title: "Continue?", metadata: { kind: "question" }, fields: [{ key: "q0", type: "string", title: "Answer", required: true }] });
@@ -1036,6 +1355,15 @@ test("native model discovery accepts missing display names", async (t) => {
   } });
   const catalog = await f.adapter.listModels(process.cwd(), new AbortController().signal);
   assert.deepEqual(catalog.models, [{ providerID: "native", id: "unnamed", name: undefined }]);
+});
+
+test("native model discovery rejects an enabled entry without provider identity", async (t) => {
+  const f = await fixture(t, { onRequest: ({ url, json }) => {
+    if (url.pathname !== "/api/model") return;
+    json({ data: [{ id: "unqualified", enabled: true }] });
+    return true;
+  } });
+  await assert.rejects(f.adapter.listModels(process.cwd(), new AbortController().signal), /invalid model catalog/u);
 });
 
 test("native model discovery is credential-free and switching precedes exact prompt admission", async (t) => {

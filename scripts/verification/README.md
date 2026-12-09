@@ -1,6 +1,6 @@
 # OpenCode compatibility harness
 
-Run from the repository with Node 22 or newer:
+Run from the repository with Node 22.13 or newer:
 
 ```sh
 npm test
