@@ -1,6 +1,6 @@
 # Tear routine pilot
 
-This is the routines-only slice of [STU-989](https://linear.app/lunchpaillabs/issue/STU-989/pipa-pilot-tear-model-based-testing-for-lifecycle-reliability#comment-b3fe7a69). Session lifecycle and restart/recovery are still open. The pilot adds no runtime behavior, release step, or CI job.
+This is the original routine scheduling slice of [STU-989](https://linear.app/lunchpaillabs/issue/STU-989/pipa-pilot-tear-model-based-testing-for-lifecycle-reliability). See the [session and recovery extension](lifecycle-tear-pilot.md) for the other models. The pilot adds no runtime behavior, release step, or CI job.
 
 ## Contract under test
 

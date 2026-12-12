@@ -25,6 +25,7 @@
     "test:beta": "node scripts/test-opencode-matrix.mjs --smoke",
     "test:slack:routines": "node scripts/slack-routine-eval.mjs",
     "test:tear:routines": "tear test scripts/verification/routines.tear.ts",
+    "test:tear:lifecycle": "tear test scripts/verification/sessions.tear.ts scripts/verification/recovery.tear.ts",
     "test:slack:release": "node scripts/slack-release-eval.mjs",
     "build:task-ui": "node scripts/build-task-ui.mjs",
     "test:task-ui:native": "node scripts/verification/task-ui-native-browser.mjs"
