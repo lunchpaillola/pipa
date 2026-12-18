@@ -1834,7 +1834,11 @@ test("Slack composition subscribes mentions, restores sessions, and ignores unsu
   }
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls.length, beforeIgnored);
-  await handlers.mention(thread, { id: "too-large", text: "@U1 summarize", attachments: [{ ...attachment, size: 10 * 1024 * 1024 + 1 }], author: human, raw: {} });
+  await handlers.mention(thread, {
+    id: "too-large", text: "@U1 summarize", author: human,
+    attachments: [{ ...attachment, size: 10 * 1024 * 1024 + 1 }, { fetchData: async () => Buffer.from("voice") }],
+    raw: { files: [{ name: "notes.txt" }, { subtype: "slack_audio" }] },
+  });
   await waitFor(() => posts.includes("Pipa can read files up to 10 MiB each."));
   assert.equal(calls.length, beforeIgnored);
   await handlers.subscribed(thread, { id: "missing-size", text: "no declared size", attachments: [{ ...attachment, size: undefined }], author: human, raw: { subtype: "file_share" } });
@@ -1995,7 +1999,7 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
     transcribeVoice: async (data) => {
       heard.push(data);
       if (!data.length) throw new Error("private transcriber diagnostics");
-      if (data.toString() === "revocation") {
+      if (data.equals(Buffer.from("revocation"))) {
         transcriptionStarted.resolve();
         await resumeTranscription.promise;
       }
@@ -2012,7 +2016,7 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
   t.after(() => app.shutdown());
   const channel = { id: "slack:C1", postEphemeral: async (_user, text) => confirmations.push(text) };
   const voice = (text = "", data = audio) => ({
-    id: "2.0", text, author, attachments: [{ mimeType: "video/mp4", fetchData: async () => data }],
+    id: "2.0", text, author, attachments: [{ mimeType: "video/mp4", size: data.length, fetchData: async () => data }],
     raw: { ts: "2.0", thread_ts: "1.0", subtype: "file_share", files: [{ subtype: "slack_audio" }] },
   });
   const thread = { id: "slack:C1:1.0", adapter: { async addReaction() {}, async removeReaction() { completed++; } },
@@ -2033,12 +2037,16 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
   assert.match(confirmations.at(-1), /\/chopper voice for spoken replies/u);
   await set("voice");
   assert.match(confirmations.at(-1), /are on/u);
-  const mixed = voice("Caption");
+  const largeAudio = Buffer.alloc(10 * 1024 * 1024 + 1);
+  const mixed = voice("Caption", largeAudio);
   const document = { mimeType: "text/plain", fetchData: async () => Buffer.from("document") };
   mixed.attachments.unshift(document);
   mixed.raw.files.unshift({ name: "document.txt" });
   reply(thread, mixed);
+  await waitFor(() => posts.length >= 2);
+  assert.deepEqual(posts[1], { markdown: "Reply 2" });
   await waitFor(() => posts.length === 3);
+  assert.equal(heard[1], largeAudio);
   assert.equal(turns[1].prompt, "Caption\n\nVoice note transcript:\nSynthetic note.");
   assert.deepEqual(turns[1].attachments, [document]);
   assert.deepEqual(posts.slice(1), [{ markdown: "Reply 2" }, { markdown: "", files: [{ filename: "voice-reply.mp3", data: audio }] }]);

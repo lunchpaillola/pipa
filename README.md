@@ -172,9 +172,9 @@ Scopes alone are not sufficient: keep Socket Mode enabled, install/invite the bo
 
 ### Files
 
-Include a text prompt with attachments. Incoming messages allow up to 10 files, each at most 10 MiB. Temporary copies are removed after the turn. Your model must support the files you send.
+Include a text prompt with attachments. Incoming messages allow up to 10 model attachments, each at most 10 MiB. Temporary copies are removed after the turn. Your model must support the files you send.
 
-Slack voice notes are an exception: send a voice note with or without a caption in a thread Pipa already follows. Pipa transcribes the clip on its host and sends the transcript and caption to OpenCode, not the audio. The host needs `ffmpeg`, the Python `whisper` CLI, and `PIPA_WHISPER_MODEL` set to the absolute path of a trusted local Whisper model file.
+Send a native Slack voice note with or without a caption in a thread Pipa already follows. Pipa transcribes the clip on its host and sends the transcript and caption to OpenCode, not the audio. The 10 MiB model attachment limit does not apply to native voice notes. The host needs `ffmpeg`, the Python `whisper` CLI, and `PIPA_WHISPER_MODEL` set to the absolute path of a trusted local Whisper model file.
 
 On macOS with OpenCode v1 or v2, enter `voice` after your app's named slash command in the channel composer (for example, `/chopper voice`). Each use toggles spoken replies and confirms the new state. The setting starts off, applies only to that channel, and resets when Pipa stops.
 

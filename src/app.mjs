@@ -495,7 +495,8 @@ export async function startPipa(options = {}) {
       }
     }
     if (subscribe) await thread.subscribe();
-    if (attachments.some(({ size }) => size !== undefined && (!Number.isSafeInteger(size) || size < 0 || size > MAX_ATTACHMENT_BYTES))) {
+    const modelAttachments = voiceNotes.length ? attachments.filter((attachment, index) => !isVoice(attachment, index)) : attachments;
+    if (modelAttachments.some(({ size }) => size !== undefined && (!Number.isSafeInteger(size) || size < 0 || size > MAX_ATTACHMENT_BYTES))) {
       await thread.post("Pipa can read files up to 10 MiB each.");
       return;
     }
@@ -532,7 +533,6 @@ export async function startPipa(options = {}) {
             for (const note of voiceNotes) {
               signal.throwIfAborted();
               const data = await withTimeout(note.fetchData(), undefined, "", signal);
-              if (data.byteLength > MAX_ATTACHMENT_BYTES) throw new Error();
               const transcript = (await (options.transcribeVoice ?? transcribeVoice)(data, signal))?.trim();
               if (!transcript) throw new Error();
               transcripts.push(transcript);
@@ -545,7 +545,7 @@ export async function startPipa(options = {}) {
           return { prompt: [prompt, `Voice note transcript:\n${transcripts.join("\n\n")}`].filter(Boolean).join("\n\n"),
             defaultModel: latest.defaultModel };
         },
-        attachments: voiceNotes.length ? attachments.filter((attachment, index) => !isVoice(attachment, index)) : attachments,
+        attachments: modelAttachments,
         workingDirectory: config.workingDirectory,
         contextEnvironment: slackContext(thread, message),
         onSession: () => undefined,

@@ -2,7 +2,7 @@
 
 ## Highlights
 
-Send a Slack voice note, with or without a caption, in a thread Pipa already follows. Pipa transcribes it on the host and sends the transcript and any caption to OpenCode. On macOS, use your app’s existing named slash command with `voice` (for example, `/chopper voice`) to toggle spoken replies for that channel. The setting starts off and resets when Pipa stops. When enabled, Pipa posts the text reply first, then adds audio. Standalone typed requests stay text-only. See [PR #109](https://github.com/lunchpaillola/pipa/pull/109).
+Send a native Slack voice note, with or without a caption, in a thread Pipa already follows. Pipa transcribes it on the host and sends the transcript and any caption to OpenCode. The 10 MiB limit for files sent to OpenCode does not apply to native voice notes. On macOS, use your app’s existing named slash command with `voice` (for example, `/chopper voice`) to toggle spoken replies for that channel. The setting starts off and resets when Pipa stops. When enabled, Pipa posts the text reply first, then adds audio. Standalone typed requests stay text-only. See [PR #109](https://github.com/lunchpaillola/pipa/pull/109).
 
 ## Install and upgrade
 
