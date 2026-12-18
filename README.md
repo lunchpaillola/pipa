@@ -150,7 +150,7 @@ All links below describe current official Slack permissions. This audit covers P
 | [chat:write](https://docs.slack.dev/reference/scopes/chat.write/) | Bot | **Core replies:** sends text replies and interaction feedback. Without it Pipa cannot post ordinary replies. Also authorizes current processing-status calls. |
 | [channels:history](https://docs.slack.dev/reference/scopes/channels.history/) | Bot | **Public-channel experience:** receives `message.channels` events and permits explicit public-thread reads. Without it unmentioned public-channel follow-ups are unavailable; new mention events are a separate path. |
 | [groups:history](https://docs.slack.dev/reference/scopes/groups.history/) | Bot | **Private-channel experience:** the equivalent dependency for `message.groups` and explicit private-thread reads. Does not affect public-channel history. |
-| [commands](https://docs.slack.dev/reference/scopes/commands/) | Bot | **Optional model slash commands:** required for this entry point, not ordinary mentions/replies. Matching command registration and interactivity are also needed. |
+| [commands](https://docs.slack.dev/reference/scopes/commands/) | Bot | **Optional app slash command:** required for model and voice controls, not ordinary mentions/replies. Matching command registration and interactivity are also needed. |
 | [files:read](https://docs.slack.dev/reference/scopes/files.read/) | Bot | **Optional incoming files:** the adapter downloads private attachment URLs using the bot token. Missing access can fail an attachment-bearing request; plain text does not need it. |
 | [files:write](https://docs.slack.dev/reference/scopes/files.write/) | Bot | **Optional outgoing files:** the adapter uploads artifacts and full-form details. Artifact delivery has a text-only fallback, not a guarantee that every file-dependent interaction works. |
 | [reactions:write](https://docs.slack.dev/reference/scopes/reactions.write/) | Bot | **Optional receipt/result reactions:** eyes/success/failure reactions are best-effort: rejections are caught, but a slow or pending receipt reaction can delay the reply because Pipa awaits it before enqueueing the turn. |
@@ -173,6 +173,10 @@ Scopes alone are not sufficient: keep Socket Mode enabled, install/invite the bo
 ### Files
 
 Include a text prompt with attachments. Incoming messages allow up to 10 files, each at most 10 MiB. Temporary copies are removed after the turn. Your model must support the files you send.
+
+Slack voice notes are an exception: send a voice note with or without a caption in a thread Pipa already follows. Pipa transcribes the clip on its host and sends the transcript and caption to OpenCode, not the audio. The host needs `ffmpeg`, the Python `whisper` CLI, and `PIPA_WHISPER_MODEL` set to the absolute path of a trusted local Whisper model file.
+
+On macOS with OpenCode v1, use the existing app slash command in the channel composer (for example, `/chopper voice on` or `/chopper voice off`). Bare `/chopper voice` toggles and confirms the result. The setting starts off, applies only to that channel, and resets when Pipa stops. Typed requests always stay text-only. If audio synthesis or upload fails, the text reply is still delivered. OpenCode v2 can transcribe incoming notes, but spoken replies stay off because its shared-session API does not reliably identify which input produced a reply.
 
 Generated files must stay inside Pipa's private artifact directory under `.pipa/artifacts`. Pipa checks paths, file identity, type, count, and size before sending them. Outgoing limits are 10 files and 100 MB per file or response. If file delivery fails, Pipa retries the summary without files. Attached servers on non-loopback hosts return inline text instead.
 

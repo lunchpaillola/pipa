@@ -9,7 +9,7 @@ function modelOption(model) {
   };
 }
 
-export function createModelPicker({ chat, botName, commands, loadConfig, listModels, setting, now = Date.now }) {
+export function createModelPicker({ chat, botName, commands, loadConfig, listModels, setting, setVoice, now = Date.now }) {
   const command = commands[0];
   const pending = new Map();
   const saves = new Set();
@@ -30,7 +30,9 @@ export function createModelPicker({ chat, botName, commands, loadConfig, listMod
   chat.onSlashCommand?.(commands, async (event) => {
     const reply = (text) => event.channel.postEphemeral(event.user, text, { fallbackToDM: false });
     if (closed) return;
-    if (event.text.trim() !== "model") return reply(`Use ${command} model to choose the default for this Pipa installation.`);
+    const text = event.text.trim();
+    if (setVoice && /^voice(?:\s|$)/u.test(text)) return setVoice(event, text.slice("voice".length).trim(), reply);
+    if (text !== "model") return reply(`Use ${command} model to choose the default model or ${command} voice [on|off] for spoken replies.`);
     let token;
     try {
       const config = await loadConfig();
