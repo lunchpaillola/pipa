@@ -67,6 +67,7 @@ async function voiceExecutable(command) {
       return file;
     } catch {}
   }
+  if (command === "edge-tts") throw new VoiceSetupError("Make the edge-tts CLI (version 7.4.2) available on the Pipa host’s PATH for spoken Slack replies.");
   throw new VoiceSetupError(`Make ${command === "whisper" ? "the OpenAI Whisper CLI (whisper)" : "ffmpeg"} available on the Pipa host’s PATH, then resend the voice note or send it as text.`);
 }
 
@@ -165,11 +166,10 @@ async function transcribeVoice(data, ffmpeg, whisper, model, signal) {
 export async function synthesizeVoice(text, signal) {
   const deadline = AbortSignal.timeout(120_000);
   signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const edge = await voiceExecutable("edge-tts");
   return withScratch(signal, async (directory) => {
-    // say interprets double brackets as commands even when reading a text file.
-    await writeFile(path.join(directory, "reply.txt"), text.replace(/\[(?=\[)/g, "[ "));
-    await run("/usr/bin/say", ["-f", "reply.txt", "-o", "reply.aiff"], directory, signal);
-    await run("ffmpeg", ["-nostdin", "-i", "reply.aiff", "reply.mp3"], directory, signal);
+    await writeFile(path.join(directory, "reply.txt"), text, { signal, mode: 0o600 });
+    await run(edge, ["--file", "reply.txt", "--voice", "en-US-AriaNeural", "--write-media", "reply.mp3"], directory, signal);
     return readFile(path.join(directory, "reply.mp3"));
   });
 }

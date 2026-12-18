@@ -32,7 +32,7 @@ export function createModelPicker({ chat, botName, commands, loadConfig, listMod
     if (closed) return;
     const text = event.text.trim();
     if (setVoice && event.command === command && text === "voice") return setVoice(event, reply);
-    if (text !== "model") return reply(`Use ${command} model to choose the default model or ${command} voice for spoken replies.`);
+    if (text !== "model") return reply(`Use ${command} model to choose the default model or ${command} voice for spoken replies. Spoken replies send reply text to Microsoft using unofficial Edge TTS.`);
     let token;
     try {
       const config = await loadConfig();

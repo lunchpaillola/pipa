@@ -174,11 +174,13 @@ Scopes alone are not sufficient: keep Socket Mode enabled, install/invite the bo
 
 Include a text prompt with attachments. Incoming messages allow up to 10 model attachments, each at most 10 MiB. Temporary copies are removed after the turn. Your model must support the files you send.
 
-Send a native Slack voice note with or without a caption in a thread Pipa already follows. Pipa transcribes the clip on its host and sends the transcript and caption to OpenCode, not the audio. The 10 MiB model attachment limit does not apply to native voice notes. The host needs `ffmpeg`, the Python `whisper` CLI, and `PIPA_WHISPER_MODEL` set to the absolute path of a trusted local Whisper model file.
+Send a native Slack voice note with or without a caption in a thread Pipa already follows. Pipa transcribes the clip on its host and sends the transcript and caption to OpenCode, not the audio. The 10 MiB limit still applies to files forwarded to OpenCode, not to native voice notes.
 
-On macOS with OpenCode v1 or v2, enter `voice` after your app's named slash command in the channel composer (for example, `/chopper voice`). Each use toggles spoken replies and confirms the new state. The setting starts off, applies only to that channel, and resets when Pipa stops.
+For transcription, make `ffmpeg` and the Python `whisper` CLI available on Pipa's `PATH`. If the model isn't cached, Pipa posts a heads-up on the first eligible clip, downloads and verifies the default multilingual Whisper `base` model, then transcribes that clip. To use an existing model instead, set `PIPA_WHISPER_MODEL` to the absolute path of a readable, trusted local Whisper checkpoint.
 
-Voice notes are transcribed either way. When spoken replies are on, Pipa posts the text reply first, then adds audio. Standalone typed requests stay text-only, and the text is still available if audio synthesis or upload fails.
+For optional spoken replies, [install the unofficial `edge-tts` CLI](https://pypi.org/project/edge-tts/7.4.2/) on the Pipa host and make it available on Pipa's `PATH` (for example, `uv tool install edge-tts==7.4.2`). Use your app's existing named slash command in the channel composer (for example, `/chopper voice`). It toggles spoken replies for that channel; when turning them on, Slack must accept a private notice that Pipa will send reply text to Microsoft for speech synthesis. There is no second confirmation. The setting starts off and resets when Pipa stops.
+
+Voice notes are transcribed either way. When spoken replies are on, Pipa posts the text reply first, then attempts to add an MP3. Pipa sends only the assistant's reply text to Microsoft for synthesis, not the original audio or a separate transcript. Standalone typed requests stay text-only, and the text is still available if audio synthesis or upload fails.
 
 Generated files must stay inside Pipa's private artifact directory under `.pipa/artifacts`. Pipa checks paths, file identity, type, count, and size before sending them. Outgoing limits are 10 files and 100 MB per file or response. If file delivery fails, Pipa retries the summary without files. Attached servers on non-loopback hosts return inline text instead.
 

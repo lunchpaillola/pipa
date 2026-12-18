@@ -339,6 +339,7 @@ export async function startPipa(options = {}) {
     } }),
   }) : null;
   const spokenChannels = new Set();
+  const enablingSpokenChannels = new Set();
   const modelPicker = createModelPicker({ chat, botName: config.botName, commands, loadConfig: loadCurrentConfig,
     listModels: async (signal) => {
       const catalog = await executor.listModels({ workingDirectory: config.workingDirectory, signal });
@@ -349,12 +350,22 @@ export async function startPipa(options = {}) {
     const current = await loadCurrentConfig();
     if (!accepting) return;
     const channelId = event.channel.id.split(":")[1];
-    if (!/^[CG][A-Z0-9]+$/u.test(channelId ?? "") || !event.user?.userId || event.user.isBot
+    if (!/^[CG][A-Z0-9]+$/u.test(channelId ?? "") || event.channel.isDM || event.channel.channelVisibility === "external"
+      || event.adapter?.getChannelVisibility?.(event.channel.id) === "external" || !event.user?.userId || event.user.isBot
       || !isAuthorized(event.channel, { author: event.user }, current)) return reply("You can't change voice replies in this channel.");
-    const enabled = !spokenChannels.has(channelId);
-    if (enabled) spokenChannels.add(channelId);
-    else spokenChannels.delete(channelId);
-    return reply(`Voice replies are ${enabled ? "on" : "off"} in this channel.`);
+    if (spokenChannels.delete(channelId)) return reply("Voice replies are off in this channel.");
+    if (enablingSpokenChannels.has(channelId)) return reply("Voice replies are still off while Slack confirms the private notice.");
+    enablingSpokenChannels.add(channelId);
+    try {
+      const disclosure = await reply(`Voice replies are on in this channel. Pipa sends its reply text to Microsoft to generate audio. Run ${commands[0]} voice again to turn it off.`);
+      if (!disclosure?.id || disclosure.raw?.ok !== true || !accepting) return;
+      const latest = await loadCurrentConfig();
+      if (accepting && isAuthorized(event.channel, { author: event.user }, latest)) spokenChannels.add(channelId);
+    } catch {
+      process.stderr.write("Pipa could not confirm the private spoken-reply notice in Slack.\n");
+    } finally {
+      enablingSpokenChannels.delete(channelId);
+    }
   }
   chat.onAction?.(interactions.onAction);
   chat.onModalSubmit?.("pipa_custom", interactions.onCustomAnswer);
@@ -511,12 +522,15 @@ export async function startPipa(options = {}) {
       if (!spokenChannels.has(channelId)) return;
       try {
         await authorize(signal);
+        if (!accepting || signal?.aborted || !spokenChannels.has(channelId)
+          || thread.adapter.getChannelVisibility?.(thread.id) === "external") return;
         const data = await (options.synthesizeVoice ?? synthesizeVoice)(text, signal);
         await authorize(signal);
-        if (!spokenChannels.has(channelId)) return;
+        if (!accepting || signal?.aborted || !spokenChannels.has(channelId)) return;
         await thread.post({ markdown: "", files: [{ filename: "voice-reply.mp3", data }] });
-      } catch {
-        if (!signal?.aborted) process.stderr.write("Pipa could not deliver a spoken Slack reply.\n");
+      } catch (error) {
+        if (!signal?.aborted) process.stderr.write(error instanceof VoiceSetupError
+          ? `${error.message}\n` : "Pipa could not deliver a spoken Slack reply.\n");
       }
     } : undefined;
     await react(thread, message, "eyes");
@@ -536,9 +550,8 @@ export async function startPipa(options = {}) {
               const data = await withTimeout(note.fetchData(), undefined, "", signal);
               const transcript = (await (voiceTranscriber
                 ? voiceTranscriber.transcribe(data, signal, async (setupSignal) => {
-                  const noticeSignal = AbortSignal.any([signal, setupSignal]);
-                  await authorize(noticeSignal);
-                  noticeSignal.throwIfAborted();
+                  await authorize(setupSignal);
+                  setupSignal.throwIfAborted();
                   await thread.post("Pipa is downloading its Whisper model for local voice transcription. I’ll transcribe this clip once it’s ready.");
                 })
                 : options.transcribeVoice(data, signal)))?.trim();

@@ -140,13 +140,13 @@ test("cold setup waits for the heads-up, shares a download through turn replacem
   }), replaced);
   await noticeStarted.promise;
   assert.equal(fetches, 0);
-  noticePosted.resolve();
-  await fetchStarted.promise;
   const secondResult = assert.rejects(voice.transcribe(clip, second.signal, () => assert.fail("Duplicate notice")),
     /couldn’t set up its Whisper model/u);
   while (!getEventListeners(second.signal, "abort").length) await setImmediate(undefined, { signal: t.signal });
   first.abort(replaced);
   await firstResult;
+  noticePosted.resolve();
+  await fetchStarted.promise;
   const [scratch] = await readdir(cache);
   assert.equal((await stat(path.join(cache, scratch))).mode & 0o777, 0o700);
   response.resolve(new Response("bad checksum"));

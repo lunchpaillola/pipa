@@ -2014,7 +2014,10 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
     checkSlackToken: async () => ({ ok: true }),
   });
   t.after(() => app.shutdown());
-  const channel = { id: "slack:C1", postEphemeral: async (_user, text) => confirmations.push(text) };
+  const channel = { id: "slack:C1", async postEphemeral(_user, text) {
+    confirmations.push(text);
+    return { id: "3.0", raw: { ok: true } };
+  } };
   const voice = (text = "", data = audio) => ({
     id: "2.0", text, author, attachments: [{ mimeType: "video/mp4", size: data.length, fetchData: async () => data }],
     raw: { ts: "2.0", thread_ts: "1.0", subtype: "file_share", files: [{ subtype: "slack_audio" }] },
@@ -2032,7 +2035,7 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
   await set("voice", { userId: "U2" });
   assert.match(confirmations.at(-1), /can't change/u);
   await set("voice on");
-  assert.match(confirmations.at(-1), /\/chopper voice for spoken replies/u);
+  assert.match(confirmations.at(-1), /\/chopper voice for spoken replies.*reply text to Microsoft/u);
   await command({ command: "/pipa", text: "voice", user: author, channel });
   assert.match(confirmations.at(-1), /\/chopper voice for spoken replies/u);
   await set("voice");
@@ -2097,7 +2100,25 @@ test("v2 posts one spoken reply per voice callback when enabled and keeps typed 
   const confirmations = [];
   const audio = Buffer.from("audio fixture");
   const user = { userId: "U1" };
-  const channel = { id: "slack:C1", postEphemeral: async (_user, text) => confirmations.push(text) };
+  const accepted = { id: "3.0", raw: { ok: true } };
+  const disclosureStarted = Promise.withResolvers();
+  const disclosure = Promise.withResolvers();
+  const synthesisStarted = Promise.withResolvers();
+  const synthesis = Promise.withResolvers();
+  const authorizationStarted = Promise.withResolvers();
+  const authorization = Promise.withResolvers();
+  const spoken = [];
+  const config = { botName: "Chopper", workingDirectory: "/work" };
+  let revoke = false;
+  let holdAuthorization = false;
+  let acceptDisclosure = async () => undefined;
+  const channel = { id: "slack:C1", async postEphemeral(recipient, text, options) {
+    assert.equal(recipient, user);
+    assert.deepEqual(options, { fallbackToDM: false });
+    confirmations.push(text);
+    if (/reply text to Microsoft/u.test(text)) return acceptDisclosure();
+    return accepted;
+  } };
   let reply, command;
   const app = await startPipa({
     chat: {
@@ -2107,7 +2128,15 @@ test("v2 posts one spoken reply per voice callback when enabled and keeps typed 
       async initialize() {},
       async shutdown() {},
     },
-    config: { botName: "Chopper", workingDirectory: "/work" },
+    config,
+    loadCurrentConfig: async () => {
+      if (holdAuthorization) {
+        holdAuthorization = false;
+        authorizationStarted.resolve();
+        await authorization.promise;
+      }
+      return revoke ? { ...config, allowedSlackUserIds: ["U2"] } : config;
+    },
     checkSlackToken: async () => ({ ok: true }),
     executor: {
       capabilities: { backgroundResponses: true },
@@ -2118,11 +2147,23 @@ test("v2 posts one spoken reply per voice callback when enabled and keeps typed 
       stopAll() {},
     },
     transcribeVoice: async () => "Synthetic note.",
-    synthesizeVoice: async () => audio,
+    synthesizeVoice: async (text) => {
+      assert.deepEqual(posts.at(-1), { markdown: text });
+      spoken.push(text);
+      if (text === "Disable during synthesis") {
+        synthesisStarted.resolve();
+        await synthesis.promise;
+      }
+      return audio;
+    },
   });
   t.after(() => app.shutdown());
   const thread = { id: "slack:C1:1.0", adapter: { async addReaction() {}, async removeReaction() {} },
-    post: async (value) => { posts.push(value); return { id: "3.0" }; } };
+    post: async (value) => {
+      posts.push(value);
+      if (value.markdown === "Disable during authorization") holdAuthorization = true;
+      return { id: "3.0" };
+    } };
   const signal = new AbortController().signal;
   async function send(text, voice = false) {
     const next = turns.length + 1;
@@ -2134,28 +2175,79 @@ test("v2 posts one spoken reply per voice callback when enabled and keeps typed 
     return turns.at(-1);
   }
 
+  const toggle = (adapter) => command({ command: "/chopper", text: "voice", channel, user, adapter });
+  await toggle({ getChannelVisibility(id) { assert.equal(id, channel.id); return "external"; } });
+  assert.match(confirmations.at(-1), /can't change voice replies/u);
   const off = await send("", true);
   assert.equal(off.prompt, "Voice note transcript:\nSynthetic note.");
   await off.onResponse({ text: "Voice off" }, signal);
-  await command({ command: "/chopper", text: "voice", channel, user });
-  assert.equal(confirmations.at(-1), "Voice replies are on in this channel.");
+  await toggle();
+  const failed = await send("", true);
+  await failed.onResponse({ text: "Disclosure not accepted" }, signal);
+  assert.deepEqual(spoken, []);
+  acceptDisclosure = async () => { throw new Error("Slack rejected the disclosure"); };
+  await toggle();
+  const rejected = await send("", true);
+  await rejected.onResponse({ text: "Disclosure rejected" }, signal);
+  assert.deepEqual(spoken, []);
+  acceptDisclosure = async () => {
+    disclosureStarted.resolve();
+    return disclosure.promise;
+  };
+  const enabling = toggle();
+  await disclosureStarted.promise;
+  assert.match(confirmations.at(-1), /on in this channel.*reply text to Microsoft/u);
+  const inFlight = await send("", true);
+  await inFlight.onResponse({ text: "Disclosure pending" }, signal);
+  const noticeCount = confirmations.length;
+  await toggle();
+  assert.ok(confirmations.slice(noticeCount).every((text) => !/reply text to Microsoft/u.test(text)));
+  revoke = true;
+  disclosure.resolve(accepted);
+  await enabling;
+  revoke = false;
+  const revoked = await send("", true);
+  await revoked.onResponse({ text: "Authorization revoked during disclosure" }, signal);
+  assert.deepEqual(spoken, []);
+
+  acceptDisclosure = async () => accepted;
+  await toggle();
   const on = await send("", true);
   await on.onResponse({ text: "Voice on" }, signal);
   await on.onResponse({ text: "Later update" }, signal);
   const typed = await send("Typed");
   await typed.onResponse({ text: "Typed reply" }, signal);
-  await command({ command: "/chopper", text: "voice", channel, user });
+  const disabling = await send("", true);
+  const delivering = disabling.onResponse({ text: "Disable during synthesis" }, signal);
+  await synthesisStarted.promise;
+  await toggle();
   assert.equal(confirmations.at(-1), "Voice replies are off in this channel.");
+  synthesis.resolve();
+  await delivering;
+  await toggle();
+  const authorizing = await send("", true);
+  const checked = authorizing.onResponse({ text: "Disable during authorization" }, signal);
+  await authorizationStarted.promise;
+  await toggle();
+  authorization.resolve();
+  await checked;
   const disabled = await send("", true);
   await disabled.onResponse({ text: "Voice off again" }, signal);
   assert.deepEqual(posts, [
     { markdown: "Voice off" },
+    { markdown: "Disclosure not accepted" },
+    { markdown: "Disclosure rejected" },
+    { markdown: "Disclosure pending" },
+    { markdown: "Authorization revoked during disclosure" },
     { markdown: "Voice on" },
     { markdown: "", files: [{ filename: "voice-reply.mp3", data: audio }] },
     { markdown: "Later update" },
     { markdown: "Typed reply" },
+    { markdown: "Disable during synthesis" },
+    { markdown: "Disable during authorization" },
     { markdown: "Voice off again" },
   ]);
+  assert.deepEqual(spoken, ["Voice on", "Disable during synthesis"]);
 });
 
 test("interrupted Slack messages lose their eyes without a stale success reaction", async () => {
