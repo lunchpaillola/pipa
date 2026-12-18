@@ -9,7 +9,7 @@ import { richSlackReply } from "./slack-cards.mjs";
 import { formQuestion, textAnswer } from "./slack-forms.mjs";
 import { safeError } from "./errors.mjs";
 import { warnMissingSlackScopes } from "./slack-permissions.mjs";
-import { synthesizeVoice, transcribeVoice } from "./slack-voice.mjs";
+import { createVoiceTranscriber, synthesizeVoice, VoiceSetupError } from "./slack-voice.mjs";
 import { createTaskStore } from "./tasks.mjs";
 import { createTaskService, taskSigningKey } from "./task-service.mjs";
 import { checkOpenCodeConnection, createOpenCodeExecutor, MAX_ATTACHMENT_BYTES, parseOpenCodeVersion, PipaRestartingError, PipaStoppedError, runOpenCodeVersion, startSocketOpenCodeServer } from "./opencode.mjs";
@@ -435,6 +435,7 @@ export async function startPipa(options = {}) {
     finally { dispatches.delete(pending); }
   }
 
+  const voiceTranscriber = options.transcribeVoice ? undefined : createVoiceTranscriber(paths.directory);
   const handle = async (thread, message, subscribe) => {
     const attachments = message.attachments ?? [];
     const isVoice = (_, index) => message.raw?.files?.[index]?.subtype === "slack_audio";
@@ -533,12 +534,20 @@ export async function startPipa(options = {}) {
             for (const note of voiceNotes) {
               signal.throwIfAborted();
               const data = await withTimeout(note.fetchData(), undefined, "", signal);
-              const transcript = (await (options.transcribeVoice ?? transcribeVoice)(data, signal))?.trim();
+              const transcript = (await (voiceTranscriber
+                ? voiceTranscriber.transcribe(data, signal, async (setupSignal) => {
+                  const noticeSignal = AbortSignal.any([signal, setupSignal]);
+                  await authorize(noticeSignal);
+                  noticeSignal.throwIfAborted();
+                  await thread.post("Pipa is downloading its Whisper model for local voice transcription. I’ll transcribe this clip once it’s ready.");
+                })
+                : options.transcribeVoice(data, signal)))?.trim();
               if (!transcript) throw new Error();
               transcripts.push(transcript);
             }
-          } catch {
+          } catch (error) {
             signal.throwIfAborted();
+            if (voiceTranscriber && error instanceof VoiceSetupError) throw error;
             throw new Error("I couldn't transcribe the Slack voice note. Try recording it again or send it as text.");
           }
           const latest = await authorize(signal);
@@ -564,7 +573,7 @@ export async function startPipa(options = {}) {
         },
         deliverFailure: async (error, signal) => {
           if (signal?.aborted) return;
-          if (existingThread) {
+          if (existingThread || voiceNotes.length) {
             try { await authorize(signal); } catch { return; }
           }
           return thread.post(error instanceof PipaRestartingError
@@ -588,6 +597,7 @@ export async function startPipa(options = {}) {
   const stop = (reason = new PipaStoppedError()) => {
     if (!accepting) return;
     accepting = false;
+    voiceTranscriber?.stop();
     dispatchShutdown.abort(reason);
     modelPicker.close();
     routineScheduler?.stop(reason);
@@ -662,6 +672,7 @@ export async function startPipa(options = {}) {
           await routineScheduler?.drain();
           await Promise.allSettled([...dispatches]);
           await runner.drain();
+          await voiceTranscriber?.drain();
           await executor.drain?.();
           await chat.shutdown();
           server?.stop();
