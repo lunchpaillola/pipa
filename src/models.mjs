@@ -31,8 +31,8 @@ export function createModelPicker({ chat, botName, commands, loadConfig, listMod
     const reply = (text) => event.channel.postEphemeral(event.user, text, { fallbackToDM: false });
     if (closed) return;
     const text = event.text.trim();
-    if (setVoice && /^voice(?:\s|$)/u.test(text)) return setVoice(event, text.slice("voice".length).trim(), reply);
-    if (text !== "model") return reply(`Use ${command} model to choose the default model or ${command} voice [on|off] for spoken replies.`);
+    if (setVoice && event.command === command && text === "voice") return setVoice(event, reply);
+    if (text !== "model") return reply(`Use ${command} model to choose the default model or ${command} voice for spoken replies.`);
     let token;
     try {
       const config = await loadConfig();

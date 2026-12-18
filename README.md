@@ -176,7 +176,9 @@ Include a text prompt with attachments. Incoming messages allow up to 10 files, 
 
 Slack voice notes are an exception: send a voice note with or without a caption in a thread Pipa already follows. Pipa transcribes the clip on its host and sends the transcript and caption to OpenCode, not the audio. The host needs `ffmpeg`, the Python `whisper` CLI, and `PIPA_WHISPER_MODEL` set to the absolute path of a trusted local Whisper model file.
 
-On macOS with OpenCode v1, use the existing app slash command in the channel composer (for example, `/chopper voice on` or `/chopper voice off`). Bare `/chopper voice` toggles and confirms the result. The setting starts off, applies only to that channel, and resets when Pipa stops. Typed requests always stay text-only. If audio synthesis or upload fails, the text reply is still delivered. OpenCode v2 can transcribe incoming notes, but spoken replies stay off because its shared-session API does not reliably identify which input produced a reply.
+On macOS with OpenCode v1 or v2, enter `voice` after your app's named slash command in the channel composer (for example, `/chopper voice`). Each use toggles spoken replies and confirms the new state. The setting starts off, applies only to that channel, and resets when Pipa stops.
+
+Voice notes are transcribed either way. When spoken replies are on, Pipa posts the text reply first, then adds audio. Standalone typed requests stay text-only, and the text is still available if audio synthesis or upload fails.
 
 Generated files must stay inside Pipa's private artifact directory under `.pipa/artifacts`. Pipa checks paths, file identity, type, count, and size before sending them. Outgoing limits are 10 files and 100 MB per file or response. If file delivery fails, Pipa retries the summary without files. Attached servers on non-loopback hosts return inline text instead.
 

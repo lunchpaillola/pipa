@@ -344,18 +344,14 @@ export async function startPipa(options = {}) {
       const catalog = await executor.listModels({ workingDirectory: config.workingDirectory, signal });
       return catalog.models.map((model) => ({ providerID: model.providerID, modelID: model.id, name: model.name }));
     }, setting: createModelSetting(paths.config), setVoice });
-  async function setVoice(event, mode, reply) {
+  async function setVoice(event, reply) {
     if (!accepting) return;
     const current = await loadCurrentConfig();
     if (!accepting) return;
     const channelId = event.channel.id.split(":")[1];
     if (!/^[CG][A-Z0-9]+$/u.test(channelId ?? "") || !event.user?.userId || event.user.isBot
       || !isAuthorized(event.channel, { author: event.user }, current)) return reply("You can't change voice replies in this channel.");
-    if (mode && mode !== "on" && mode !== "off") return reply(`Use ${commands[0]} voice [on|off].`);
-    const enabled = mode ? mode === "on" : !spokenChannels.has(channelId);
-    if (enabled && executor.capabilities?.backgroundResponses) {
-      return reply("Voice replies are off. This OpenCode version doesn't identify which input produced a shared-session reply.");
-    }
+    const enabled = !spokenChannels.has(channelId);
     if (enabled) spokenChannels.add(channelId);
     else spokenChannels.delete(channelId);
     return reply(`Voice replies are ${enabled ? "on" : "off"} in this channel.`);
@@ -370,17 +366,20 @@ export async function startPipa(options = {}) {
     for (const entry of pending) await finishReaction(entry.thread, entry.message, entry.message === currentMessage ? emoji : null);
   };
 
-  function followCallbacks(thread, message, authorize) {
+  async function postReply(thread, result, signal, speak) {
+    if (await postResult(thread, result, signal) && result.text) await speak?.(result.text, signal);
+  }
+
+  function followCallbacks(thread, message, speak) {
     const allowed = async (signal) => {
       if (!accepting || signal?.aborted) return false;
-      if (authorize) return Boolean(await authorize(signal).catch(() => null));
       const current = await loadCurrentConfig();
       return isAuthorized(thread, message, current);
     };
     return {
       onResponse: async (result, signal) => {
         if (!await allowed(signal)) return;
-        await postResult(thread, result, signal);
+        await postReply(thread, result, signal, speak);
         if (message) await finishPendingReactions(thread.id, message, "white_check_mark");
       },
       onError: async (error, signal) => {
@@ -440,8 +439,10 @@ export async function startPipa(options = {}) {
     const attachments = message.attachments ?? [];
     const isVoice = (_, index) => message.raw?.files?.[index]?.subtype === "slack_audio";
     const voiceNotes = attachments.filter(isVoice);
-    if (!accepting || !isAuthorized(thread, message, config) || shouldIgnore(thread, message, config, voiceNotes.length)) return;
-    if (config.mentionOnly && !subscribe && !message.isMention) return;
+    const allowed = (current) => isAuthorized(thread, message, current)
+      && !shouldIgnore(thread, message, current, voiceNotes.length)
+      && (!current.mentionOnly || subscribe || message.isMention);
+    if (!accepting || !allowed(config)) return;
     let messageText = subscribe || message.isMention ? stripMention(message.text) : (message.text ?? "").trim();
     // Chat SDK can turn the leading bot mention into its display name.
     const botMention = `<@${thread.adapter?.botUserId}>`;
@@ -461,8 +462,7 @@ export async function startPipa(options = {}) {
       signal?.throwIfAborted();
       if (!accepting) throw new PipaStoppedError();
       const current = await withTimeout(loadCurrentConfig(), undefined, "", signal);
-      if (!isAuthorized(thread, message, current) || shouldIgnore(thread, message, current, voiceNotes.length)
-        || (current.mentionOnly && !subscribe && !message.isMention)) throw new Error("Slack destination or requester is no longer allowed.");
+      if (!allowed(current)) throw new Error("Slack destination or requester is no longer allowed.");
       return current;
     };
     if (!message.author?.isBot && rawText?.startsWith(botMention)) {
@@ -501,9 +501,12 @@ export async function startPipa(options = {}) {
     }
     if (!accepting) return;
 
-    const channelId = thread.id.split(":")[1];
-    const speak = voiceNotes.length ? async (text, signal) => {
-      if (!text || !spokenChannels.has(channelId)) return;
+    let voiceReplyPending = voiceNotes.length > 0;
+    const speak = voiceReplyPending ? async (text, signal) => {
+      if (!voiceReplyPending) return;
+      voiceReplyPending = false;
+      const channelId = thread.id.split(":")[1];
+      if (!spokenChannels.has(channelId)) return;
       try {
         await authorize(signal);
         const data = await (options.synthesizeVoice ?? synthesizeVoice)(text, signal);
@@ -530,9 +533,9 @@ export async function startPipa(options = {}) {
               signal.throwIfAborted();
               const data = await withTimeout(note.fetchData(), undefined, "", signal);
               if (data.byteLength > MAX_ATTACHMENT_BYTES) throw new Error();
-              const transcript = await (options.transcribeVoice ?? transcribeVoice)(data, signal);
-              if (!transcript?.trim()) throw new Error();
-              transcripts.push(transcript.trim());
+              const transcript = (await (options.transcribeVoice ?? transcribeVoice)(data, signal))?.trim();
+              if (!transcript) throw new Error();
+              transcripts.push(transcript);
             }
           } catch {
             signal.throwIfAborted();
@@ -553,13 +556,11 @@ export async function startPipa(options = {}) {
         onInteraction: (interaction) => interactions.onInteraction(interactionContext, interaction),
         onPermissionReplied: interactions.onPermissionReplied,
         onPermissionsReconciled: interactions.onPermissionsReconciled,
-        ...(executor.capabilities?.backgroundResponses ? followCallbacks(thread, message) : {}),
+        ...(executor.capabilities?.backgroundResponses ? followCallbacks(thread, message, speak) : {}),
         startTyping: () => thread.startTyping("Working on it..."),
         deliver: async (result, signal) => {
           if (existingThread) await authorize(signal);
-          const posted = await postResult(thread, result, signal);
-          if (posted) await speak?.(result.text, signal);
-          return posted;
+          await postReply(thread, result, signal, speak);
         },
         deliverFailure: async (error, signal) => {
           if (signal?.aborted) return;

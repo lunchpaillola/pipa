@@ -2017,7 +2017,7 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
   });
   const thread = { id: "slack:C1:1.0", adapter: { async addReaction() {}, async removeReaction() { completed++; } },
     post: async (value) => { posts.push(value); return { id: "3.0" }; } };
-  const set = (text, user = author) => command({ text, user, channel });
+  const set = (text, user = author) => command({ command: "/chopper", text, user, channel });
 
   reply(thread, voice());
   await waitFor(() => posts.length === 1);
@@ -2025,13 +2025,22 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
   assert.deepEqual(turns[0].attachments, []);
   assert.equal(synthesized, 0);
 
-  await set("voice on", { userId: "U2" });
+  await set("voice", { userId: "U2" });
   assert.match(confirmations.at(-1), /can't change/u);
   await set("voice on");
+  assert.match(confirmations.at(-1), /\/chopper voice for spoken replies/u);
+  await command({ command: "/pipa", text: "voice", user: author, channel });
+  assert.match(confirmations.at(-1), /\/chopper voice for spoken replies/u);
+  await set("voice");
   assert.match(confirmations.at(-1), /are on/u);
-  reply(thread, voice("Caption"));
+  const mixed = voice("Caption");
+  const document = { mimeType: "text/plain", fetchData: async () => Buffer.from("document") };
+  mixed.attachments.unshift(document);
+  mixed.raw.files.unshift({ name: "document.txt" });
+  reply(thread, mixed);
   await waitFor(() => posts.length === 3);
   assert.equal(turns[1].prompt, "Caption\n\nVoice note transcript:\nSynthetic note.");
+  assert.deepEqual(turns[1].attachments, [document]);
   assert.deepEqual(posts.slice(1), [{ markdown: "Reply 2" }, { markdown: "", files: [{ filename: "voice-reply.mp3", data: audio }] }]);
 
   reply({ ...thread, id: "slack:C2:1.0" }, voice());
@@ -2044,6 +2053,8 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
   await waitFor(() => synthesized === 2);
   assert.deepEqual(posts.at(-1), { markdown: "Reply 5" });
   await set("voice off");
+  assert.match(confirmations.at(-1), /\/chopper voice for spoken replies/u);
+  await set("voice");
   assert.match(confirmations.at(-1), /are off/u);
   reply(thread, voice());
   await waitFor(() => posts.length === 7);
@@ -2070,6 +2081,73 @@ test("a followed Slack thread transcribes native voice notes and can add spoken 
   assert.equal(heard.length, 7);
   assert.equal(turns.length, 6);
   assert.equal(posts.length, 8);
+});
+
+test("v2 posts one spoken reply per voice callback when enabled and keeps typed replies as text", async (t) => {
+  const turns = [];
+  const posts = [];
+  const confirmations = [];
+  const audio = Buffer.from("audio fixture");
+  const user = { userId: "U1" };
+  const channel = { id: "slack:C1", postEphemeral: async (_user, text) => confirmations.push(text) };
+  let reply, command;
+  const app = await startPipa({
+    chat: {
+      onSlashCommand(_commands, handler) { command = handler; },
+      onNewMention() {},
+      onSubscribedMessage(handler) { reply = handler; },
+      async initialize() {},
+      async shutdown() {},
+    },
+    config: { botName: "Chopper", workingDirectory: "/work" },
+    checkSlackToken: async () => ({ ok: true }),
+    executor: {
+      capabilities: { backgroundResponses: true },
+      async runTurn(input) {
+        turns.push(input);
+        return { sessionId: "ses_voice", pending: true };
+      },
+      stopAll() {},
+    },
+    transcribeVoice: async () => "Synthetic note.",
+    synthesizeVoice: async () => audio,
+  });
+  t.after(() => app.shutdown());
+  const thread = { id: "slack:C1:1.0", adapter: { async addReaction() {}, async removeReaction() {} },
+    post: async (value) => { posts.push(value); return { id: "3.0" }; } };
+  const signal = new AbortController().signal;
+  async function send(text, voice = false) {
+    const next = turns.length + 1;
+    const ts = `${next + 1}.0`;
+    reply(thread, { id: ts, text, author: user,
+      attachments: voice ? [{ fetchData: async () => audio }] : [],
+      raw: { ts, thread_ts: "1.0", ...(voice ? { subtype: "file_share", files: [{ subtype: "slack_audio" }] } : {}) } });
+    await waitFor(() => turns.length === next);
+    return turns.at(-1);
+  }
+
+  const off = await send("", true);
+  assert.equal(off.prompt, "Voice note transcript:\nSynthetic note.");
+  await off.onResponse({ text: "Voice off" }, signal);
+  await command({ command: "/chopper", text: "voice", channel, user });
+  assert.equal(confirmations.at(-1), "Voice replies are on in this channel.");
+  const on = await send("", true);
+  await on.onResponse({ text: "Voice on" }, signal);
+  await on.onResponse({ text: "Later update" }, signal);
+  const typed = await send("Typed");
+  await typed.onResponse({ text: "Typed reply" }, signal);
+  await command({ command: "/chopper", text: "voice", channel, user });
+  assert.equal(confirmations.at(-1), "Voice replies are off in this channel.");
+  const disabled = await send("", true);
+  await disabled.onResponse({ text: "Voice off again" }, signal);
+  assert.deepEqual(posts, [
+    { markdown: "Voice off" },
+    { markdown: "Voice on" },
+    { markdown: "", files: [{ filename: "voice-reply.mp3", data: audio }] },
+    { markdown: "Later update" },
+    { markdown: "Typed reply" },
+    { markdown: "Voice off again" },
+  ]);
 });
 
 test("interrupted Slack messages lose their eyes without a stale success reaction", async () => {
