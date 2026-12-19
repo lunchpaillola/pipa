@@ -178,6 +178,8 @@ Send a native Slack voice note with or without a caption in a thread Pipa alread
 
 For transcription, make `ffmpeg` and the Python `whisper` CLI available on Pipa's `PATH`. If the model isn't cached, Pipa posts a heads-up on the first eligible clip, downloads and verifies the default multilingual Whisper `base` model, then transcribes that clip. To use an existing model instead, set `PIPA_WHISPER_MODEL` to the absolute path of a readable, trusted local Whisper checkpoint.
 
+Pipa removes temporary voice files after processing. If the process is killed abruptly, stale `pipa-voice-*` directories can remain in the host's temporary directory. An operator can remove them once no Pipa process is using them.
+
 For optional spoken replies, [install the unofficial `edge-tts` CLI](https://pypi.org/project/edge-tts/7.4.2/) on the Pipa host and make it available on Pipa's `PATH` (for example, `uv tool install edge-tts==7.4.2`). Use your app's existing named slash command in the channel composer (for example, `/chopper voice`). It toggles spoken replies for that channel; when turning them on, Slack must accept a private notice that Pipa will send reply text to Microsoft for speech synthesis. There is no second confirmation. The setting starts off and resets when Pipa stops.
 
 Voice notes are transcribed either way. When spoken replies are on, Pipa posts the text reply first, then attempts to add an MP3. Pipa sends only the assistant's reply text to Microsoft for synthesis, not the original audio or a separate transcript. Standalone typed requests stay text-only, and the text is still available if audio synthesis or upload fails.

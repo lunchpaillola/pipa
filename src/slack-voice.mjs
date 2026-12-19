@@ -75,6 +75,7 @@ export function createVoiceTranscriber(profileDirectory, fetchImpl = fetch) {
   const cache = path.resolve(profileDirectory, "cache", "whisper");
   const cachedModel = path.join(cache, `base-${modelSha}.pt`);
   const shutdown = new AbortController();
+  const notices = new Set();
   // Socket Mode holds the profile lock; all turns in this profile share one cache fill.
   let setup;
 
@@ -87,7 +88,12 @@ export function createVoiceTranscriber(profileDirectory, fetchImpl = fetch) {
     await mkdir(cache, { recursive: true, mode: 0o700 });
     const temporary = await mkdtemp(path.join(cache, ".download-"));
     try {
-      await abortable(Promise.resolve().then(() => beforeDownload(signal)), signal);
+      const notice = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return beforeDownload(signal);
+      }).finally(() => notices.delete(notice));
+      notices.add(notice);
+      await abortable(notice, signal);
       signal.throwIfAborted();
       const response = await fetchImpl(modelUrl, { signal, redirect: "error" });
       if (!response.ok || !response.body) {
@@ -139,7 +145,10 @@ export function createVoiceTranscriber(profileDirectory, fetchImpl = fetch) {
       return transcribeVoice(data, ffmpeg, whisper, model, AbortSignal.any([signal, AbortSignal.timeout(120_000)]));
     },
     stop() { shutdown.abort(); },
-    async drain() { await setup?.catch(() => undefined); },
+    async drain() {
+      await setup?.catch(() => undefined);
+      await Promise.allSettled(notices);
+    },
   };
 }
 

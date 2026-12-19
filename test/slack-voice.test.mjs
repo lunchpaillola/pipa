@@ -163,3 +163,36 @@ test("cold setup waits for the heads-up, shares a download through turn replacem
   assert.equal(fetches, 2);
   assert.deepEqual(await readdir(cache), []);
 });
+
+test("shutdown cancels model setup promptly but drains the pending Slack notice", {
+  skip: process.platform === "win32",
+  timeout: 5_000,
+}, async (t) => {
+  const home = await temporaryHome(t);
+  await fakeTools(t, home);
+  setEnv(t, "PIPA_WHISPER_MODEL", undefined);
+  let fetched = false;
+  const voice = createVoiceTranscriber(pipaPaths(home).directory, async () => {
+    fetched = true;
+    throw new Error("Unexpected model fetch");
+  });
+  const started = Promise.withResolvers();
+  const notice = Promise.withResolvers();
+  const turn = assert.rejects(voice.transcribe(Buffer.from("clip"), t.signal, () => {
+    started.resolve();
+    return notice.promise;
+  }), /couldn’t set up its Whisper model/u);
+  await started.promise;
+  voice.stop();
+  await turn;
+  let drained = false;
+  const drain = voice.drain().then(() => { drained = true; });
+  try {
+    await setImmediate();
+    assert.equal(drained, false);
+  } finally {
+    notice.reject(new Error("Slack did not deliver the notice"));
+    await drain;
+  }
+  assert.equal(fetched, false);
+});
