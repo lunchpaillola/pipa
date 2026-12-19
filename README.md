@@ -150,7 +150,7 @@ All links below describe current official Slack permissions. This audit covers P
 | [chat:write](https://docs.slack.dev/reference/scopes/chat.write/) | Bot | **Core replies:** sends text replies and interaction feedback. Without it Pipa cannot post ordinary replies. Also authorizes current processing-status calls. |
 | [channels:history](https://docs.slack.dev/reference/scopes/channels.history/) | Bot | **Public-channel experience:** receives `message.channels` events and permits explicit public-thread reads. Without it unmentioned public-channel follow-ups are unavailable; new mention events are a separate path. |
 | [groups:history](https://docs.slack.dev/reference/scopes/groups.history/) | Bot | **Private-channel experience:** the equivalent dependency for `message.groups` and explicit private-thread reads. Does not affect public-channel history. |
-| [commands](https://docs.slack.dev/reference/scopes/commands/) | Bot | **Optional model slash commands:** required for this entry point, not ordinary mentions/replies. Matching command registration and interactivity are also needed. |
+| [commands](https://docs.slack.dev/reference/scopes/commands/) | Bot | **Optional app slash command:** required for model and voice controls, not ordinary mentions/replies. Matching command registration and interactivity are also needed. |
 | [files:read](https://docs.slack.dev/reference/scopes/files.read/) | Bot | **Optional incoming files:** the adapter downloads private attachment URLs using the bot token. Missing access can fail an attachment-bearing request; plain text does not need it. |
 | [files:write](https://docs.slack.dev/reference/scopes/files.write/) | Bot | **Optional outgoing files:** the adapter uploads artifacts and full-form details. Artifact delivery has a text-only fallback, not a guarantee that every file-dependent interaction works. |
 | [reactions:write](https://docs.slack.dev/reference/scopes/reactions.write/) | Bot | **Optional receipt/result reactions:** eyes/success/failure reactions are best-effort: rejections are caught, but a slow or pending receipt reaction can delay the reply because Pipa awaits it before enqueueing the turn. |
@@ -172,7 +172,17 @@ Scopes alone are not sufficient: keep Socket Mode enabled, install/invite the bo
 
 ### Files
 
-Include a text prompt with attachments. Incoming messages allow up to 10 files, each at most 10 MiB. Temporary copies are removed after the turn. Your model must support the files you send.
+Include a text prompt with attachments. Incoming messages allow up to 10 model attachments, each at most 10 MiB. Temporary copies are removed after the turn. Your model must support the files you send.
+
+Send a native Slack voice note with or without a caption in a thread Pipa already follows. Pipa transcribes the clip on its host and sends the transcript and caption to OpenCode, not the audio. The 10 MiB limit still applies to files forwarded to OpenCode, not to native voice notes.
+
+For transcription, make `ffmpeg` and the Python `whisper` CLI available on Pipa's `PATH`. If the model isn't cached, Pipa posts a heads-up on the first eligible clip, downloads and verifies the default multilingual Whisper `base` model, then transcribes that clip. To use an existing model instead, set `PIPA_WHISPER_MODEL` to the absolute path of a readable, trusted local Whisper checkpoint.
+
+Pipa removes temporary voice files after processing. If the process is killed abruptly, stale `pipa-voice-*` directories can remain in the host's temporary directory. An operator can remove them once no Pipa process is using them.
+
+For optional spoken replies, [install the unofficial `edge-tts` CLI](https://pypi.org/project/edge-tts/7.4.2/) on the Pipa host and make it available on Pipa's `PATH` (for example, `uv tool install edge-tts==7.4.2`). Use your app's existing named slash command in the channel composer (for example, `/chopper voice`). It toggles spoken replies for that channel; when turning them on, Slack must accept a private notice that Pipa will send reply text to Microsoft for speech synthesis. There is no second confirmation. The setting starts off and resets when Pipa stops.
+
+Voice notes are transcribed either way. When spoken replies are on, Pipa posts the text reply first, then attempts to add an MP3. Pipa sends only the assistant's reply text to Microsoft for synthesis, not the original audio or a separate transcript. Standalone typed requests stay text-only, and the text is still available if audio synthesis or upload fails.
 
 Generated files must stay inside Pipa's private artifact directory under `.pipa/artifacts`. Pipa checks paths, file identity, type, count, and size before sending them. Outgoing limits are 10 files and 100 MB per file or response. If file delivery fails, Pipa retries the summary without files. Attached servers on non-loopback hosts return inline text instead.
 

@@ -9,6 +9,7 @@ import { richSlackReply } from "./slack-cards.mjs";
 import { formQuestion, textAnswer } from "./slack-forms.mjs";
 import { safeError } from "./errors.mjs";
 import { warnMissingSlackScopes } from "./slack-permissions.mjs";
+import { createVoiceTranscriber, synthesizeVoice, VoiceSetupError } from "./slack-voice.mjs";
 import { createTaskStore } from "./tasks.mjs";
 import { createTaskService, taskSigningKey } from "./task-service.mjs";
 import { checkOpenCodeConnection, createOpenCodeExecutor, MAX_ATTACHMENT_BYTES, parseOpenCodeVersion, PipaRestartingError, PipaStoppedError, runOpenCodeVersion, startSocketOpenCodeServer } from "./opencode.mjs";
@@ -337,11 +338,35 @@ export async function startPipa(options = {}) {
       authorizeDestination(snapshot.destination, await loadConfig(paths.config));
     } }),
   }) : null;
+  const spokenChannels = new Set();
+  const enablingSpokenChannels = new Set();
   const modelPicker = createModelPicker({ chat, botName: config.botName, commands, loadConfig: loadCurrentConfig,
     listModels: async (signal) => {
       const catalog = await executor.listModels({ workingDirectory: config.workingDirectory, signal });
       return catalog.models.map((model) => ({ providerID: model.providerID, modelID: model.id, name: model.name }));
-    }, setting: createModelSetting(paths.config) });
+    }, setting: createModelSetting(paths.config), setVoice });
+  async function setVoice(event, reply) {
+    if (!accepting) return;
+    const current = await loadCurrentConfig();
+    if (!accepting) return;
+    const channelId = event.channel.id.split(":")[1];
+    if (!/^[CG][A-Z0-9]+$/u.test(channelId ?? "") || event.channel.isDM || event.channel.channelVisibility === "external"
+      || event.adapter?.getChannelVisibility?.(event.channel.id) === "external" || !event.user?.userId || event.user.isBot
+      || !isAuthorized(event.channel, { author: event.user }, current)) return reply("You can't change voice replies in this channel.");
+    if (spokenChannels.delete(channelId)) return reply("Voice replies are off in this channel.");
+    if (enablingSpokenChannels.has(channelId)) return reply("Voice replies are still off while Slack confirms the private notice.");
+    enablingSpokenChannels.add(channelId);
+    try {
+      const disclosure = await reply(`Voice replies are on in this channel. Pipa sends its reply text to Microsoft to generate audio. Run ${commands[0]} voice again to turn it off.`);
+      if (!disclosure?.id || disclosure.raw?.ok !== true || !accepting) return;
+      const latest = await loadCurrentConfig();
+      if (accepting && isAuthorized(event.channel, { author: event.user }, latest)) spokenChannels.add(channelId);
+    } catch {
+      process.stderr.write("Pipa could not confirm the private spoken-reply notice in Slack.\n");
+    } finally {
+      enablingSpokenChannels.delete(channelId);
+    }
+  }
   chat.onAction?.(interactions.onAction);
   chat.onModalSubmit?.("pipa_custom", interactions.onCustomAnswer);
 
@@ -352,17 +377,20 @@ export async function startPipa(options = {}) {
     for (const entry of pending) await finishReaction(entry.thread, entry.message, entry.message === currentMessage ? emoji : null);
   };
 
-  function followCallbacks(thread, message, authorize) {
+  async function postReply(thread, result, signal, speak) {
+    if (await postResult(thread, result, signal) && result.text) await speak?.(result.text, signal);
+  }
+
+  function followCallbacks(thread, message, speak) {
     const allowed = async (signal) => {
       if (!accepting || signal?.aborted) return false;
-      if (authorize) return Boolean(await authorize(signal).catch(() => null));
       const current = await loadCurrentConfig();
       return isAuthorized(thread, message, current);
     };
     return {
       onResponse: async (result, signal) => {
         if (!await allowed(signal)) return;
-        await postResult(thread, result, signal);
+        await postReply(thread, result, signal, speak);
         if (message) await finishPendingReactions(thread.id, message, "white_check_mark");
       },
       onError: async (error, signal) => {
@@ -418,10 +446,16 @@ export async function startPipa(options = {}) {
     finally { dispatches.delete(pending); }
   }
 
+  const voiceTranscriber = options.transcribeVoice ? undefined : createVoiceTranscriber(paths.directory);
   const handle = async (thread, message, subscribe) => {
-    if (!accepting || !isAuthorized(thread, message, config) || shouldIgnore(thread, message, config)) return;
-    if (config.mentionOnly && !subscribe && !message.isMention) return;
-    let messageText = subscribe || message.isMention ? stripMention(message.text) : message.text.trim();
+    const attachments = message.attachments ?? [];
+    const isVoice = (_, index) => message.raw?.files?.[index]?.subtype === "slack_audio";
+    const voiceNotes = attachments.filter(isVoice);
+    const allowed = (current) => isAuthorized(thread, message, current)
+      && !shouldIgnore(thread, message, current, voiceNotes.length)
+      && (!current.mentionOnly || subscribe || message.isMention);
+    if (!accepting || !allowed(config)) return;
+    let messageText = subscribe || message.isMention ? stripMention(message.text) : (message.text ?? "").trim();
     // Chat SDK can turn the leading bot mention into its display name.
     const botMention = `<@${thread.adapter?.botUserId}>`;
     const rawText = message.raw?.text?.trimStart();
@@ -432,8 +466,7 @@ export async function startPipa(options = {}) {
     const missingLinks = (message.links ?? []).map((link) => link.url)
       .filter((url) => typeof url === "string" && !messageText.split(/\s+/u).includes(url));
     const prompt = missingLinks.length ? `${messageText}\n\nFull links:\n${[...new Set(missingLinks)].join("\n")}` : messageText;
-    if (!prompt) return;
-    const attachments = message.attachments ?? [];
+    if (!prompt && !voiceNotes.length) return;
     const currentTs = message.raw?.ts ?? message.id;
     const threadTs = message.raw?.thread_ts;
     const existingThread = Boolean(threadTs && currentTs && threadTs !== currentTs);
@@ -441,8 +474,7 @@ export async function startPipa(options = {}) {
       signal?.throwIfAborted();
       if (!accepting) throw new PipaStoppedError();
       const current = await withTimeout(loadCurrentConfig(), undefined, "", signal);
-      if (!isAuthorized(thread, message, current) || shouldIgnore(thread, message, current)
-        || (current.mentionOnly && !subscribe && !message.isMention)) throw new Error("Slack destination or requester is no longer allowed.");
+      if (!allowed(current)) throw new Error("Slack destination or requester is no longer allowed.");
       return current;
     };
     if (!message.author?.isBot && rawText?.startsWith(botMention)) {
@@ -475,12 +507,32 @@ export async function startPipa(options = {}) {
       }
     }
     if (subscribe) await thread.subscribe();
-    if (attachments.some(({ size }) => size !== undefined && (!Number.isSafeInteger(size) || size < 0 || size > MAX_ATTACHMENT_BYTES))) {
+    const modelAttachments = voiceNotes.length ? attachments.filter((attachment, index) => !isVoice(attachment, index)) : attachments;
+    if (modelAttachments.some(({ size }) => size !== undefined && (!Number.isSafeInteger(size) || size < 0 || size > MAX_ATTACHMENT_BYTES))) {
       await thread.post("Pipa can read files up to 10 MiB each.");
       return;
     }
     if (!accepting) return;
 
+    let voiceReplyPending = voiceNotes.length > 0;
+    const speak = voiceReplyPending ? async (text, signal) => {
+      if (!voiceReplyPending) return;
+      voiceReplyPending = false;
+      const channelId = thread.id.split(":")[1];
+      if (!spokenChannels.has(channelId)) return;
+      try {
+        await authorize(signal);
+        if (!accepting || signal?.aborted || !spokenChannels.has(channelId)
+          || thread.adapter.getChannelVisibility?.(thread.id) === "external") return;
+        const data = await (options.synthesizeVoice ?? synthesizeVoice)(text, signal);
+        await authorize(signal);
+        if (!accepting || signal?.aborted || !spokenChannels.has(channelId)) return;
+        await thread.post({ markdown: "", files: [{ filename: "voice-reply.mp3", data }] });
+      } catch (error) {
+        if (!signal?.aborted) process.stderr.write(error instanceof VoiceSetupError
+          ? `${error.message}\n` : "Pipa could not deliver a spoken Slack reply.\n");
+      }
+    } : undefined;
     await react(thread, message, "eyes");
     const pending = pendingReactions.get(thread.id) ?? [];
     pending.push({ thread, message });
@@ -490,9 +542,32 @@ export async function startPipa(options = {}) {
       const result = await runner.enqueue(thread.id, {
         prepareTurn: async (signal) => {
           const current = await authorize(signal);
-          return { prompt, defaultModel: current.defaultModel };
+          if (!voiceNotes.length) return { prompt, defaultModel: current.defaultModel };
+          const transcripts = [];
+          try {
+            for (const note of voiceNotes) {
+              signal.throwIfAborted();
+              const data = await withTimeout(note.fetchData(), undefined, "", signal);
+              const transcript = (await (voiceTranscriber
+                ? voiceTranscriber.transcribe(data, signal, async (setupSignal) => {
+                  await authorize(setupSignal);
+                  setupSignal.throwIfAborted();
+                  await thread.post("Pipa is downloading its Whisper model for local voice transcription. I’ll transcribe this clip once it’s ready.");
+                })
+                : options.transcribeVoice(data, signal)))?.trim();
+              if (!transcript) throw new Error();
+              transcripts.push(transcript);
+            }
+          } catch (error) {
+            signal.throwIfAborted();
+            if (voiceTranscriber && error instanceof VoiceSetupError) throw error;
+            throw new Error("I couldn't transcribe the Slack voice note. Try recording it again or send it as text.");
+          }
+          const latest = await authorize(signal);
+          return { prompt: [prompt, `Voice note transcript:\n${transcripts.join("\n\n")}`].filter(Boolean).join("\n\n"),
+            defaultModel: latest.defaultModel };
         },
-        attachments,
+        attachments: modelAttachments,
         workingDirectory: config.workingDirectory,
         contextEnvironment: slackContext(thread, message),
         onSession: () => undefined,
@@ -503,15 +578,15 @@ export async function startPipa(options = {}) {
         onInteraction: (interaction) => interactions.onInteraction(interactionContext, interaction),
         onPermissionReplied: interactions.onPermissionReplied,
         onPermissionsReconciled: interactions.onPermissionsReconciled,
-        ...(executor.capabilities?.backgroundResponses ? followCallbacks(thread, message) : {}),
+        ...(executor.capabilities?.backgroundResponses ? followCallbacks(thread, message, speak) : {}),
         startTyping: () => thread.startTyping("Working on it..."),
         deliver: async (result, signal) => {
           if (existingThread) await authorize(signal);
-          return postResult(thread, result, signal);
+          await postReply(thread, result, signal, speak);
         },
         deliverFailure: async (error, signal) => {
           if (signal?.aborted) return;
-          if (existingThread) {
+          if (existingThread || voiceNotes.length) {
             try { await authorize(signal); } catch { return; }
           }
           return thread.post(error instanceof PipaRestartingError
@@ -535,6 +610,7 @@ export async function startPipa(options = {}) {
   const stop = (reason = new PipaStoppedError()) => {
     if (!accepting) return;
     accepting = false;
+    voiceTranscriber?.stop();
     dispatchShutdown.abort(reason);
     modelPicker.close();
     routineScheduler?.stop(reason);
@@ -609,6 +685,7 @@ export async function startPipa(options = {}) {
           await routineScheduler?.drain();
           await Promise.allSettled([...dispatches]);
           await runner.drain();
+          await voiceTranscriber?.drain();
           await executor.drain?.();
           await chat.shutdown();
           server?.stop();
@@ -1344,14 +1421,14 @@ export async function checkSlackAppToken(token, fetchImpl = fetch) {
   return result;
 }
 
-function shouldIgnore(thread, message, config) {
+function shouldIgnore(thread, message, config, hasVoiceNote) {
   const allowedSubtypes = config.allowedSlackBotIds?.length ? ["file_share", "bot_message"] : ["file_share"];
   return message.author?.isMe
     || (message.author?.isBot && !config.allowedSlackBotIds?.length)
     || Boolean(message.raw?.subtype && !allowedSubtypes.includes(message.raw.subtype))
     || thread.channel?.isDM
     || thread.channel?.channelVisibility === "external"
-    || !message.text?.trim();
+    || (!message.text?.trim() && !hasVoiceNote);
 }
 
 function isAuthorized(thread, message, config) {
