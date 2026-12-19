@@ -1,0 +1,141 @@
+name: Publish to npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full SHA of the approved release commit on main
+        required: true
+        type: string
+      version:
+        description: Approved package version, without the v prefix
+        required: true
+        type: string
+      channel:
+        description: npm dist-tag
+        required: true
+        type: choice
+        options:
+          - beta
+          - latest
+      integrity:
+        description: SHA-512 integrity from npm pack for the inspected archive
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    # Reruns inherit the original actor's privileges rather than the rerunner's.
+    if: >-
+      github.repository == 'lunchpaillola/pipa' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '68611399' &&
+      github.run_attempt == 1
+    # Before granting npm trust, configure this environment to allow only main (no tags).
+    environment: npm-publish
+    concurrency:
+      group: npm-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_SHA: ${{ inputs.release_sha }}
+      VERSION: ${{ inputs.version }}
+      NPM_TAG: ${{ inputs.channel }}
+      APPROVED_INTEGRITY: ${{ inputs.integrity }}
+      REGISTRY: https://registry.npmjs.org
+      PACKAGE: '@usepipa/pipa'
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          # Bundles npm 11.19.1. Match this version when packing for review.
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Validate release
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          number='(0|[1-9][0-9]*)'
+          stable="$number\.$number\.$number"
+          if [[ "$NPM_TAG" == latest ]]; then
+            [[ "$VERSION" =~ ^$stable$ ]] || fail 'latest requires a stable version'
+          elif [[ "$NPM_TAG" == beta ]]; then
+            [[ "$VERSION" =~ ^$stable-beta\.$number$ ]] || fail 'beta requires a version ending in -beta.N'
+          else
+            fail 'Only beta and latest are supported'
+          fi
+          [[ "$APPROVED_INTEGRITY" =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || fail 'Supply the inspected archive integrity'
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'Use a full lowercase release commit SHA'
+          git rev-list --first-parent "$GITHUB_SHA" | grep -Fx "$RELEASE_SHA" >/dev/null ||
+            fail 'Release commit is not on the dispatched main history'
+          [[ "$(git rev-parse --verify "refs/tags/v$VERSION^{commit}")" == "$RELEASE_SHA" ]] ||
+            fail 'The existing release tag must point at the selected commit'
+          git checkout --detach "$RELEASE_SHA"
+          # The tarball's tag and publishConfig can affect npm's publish target.
+          jq -e --arg name "$PACKAGE" --arg version "$VERSION" \
+            '.name == $name and .version == $version and (has("tag") | not)
+             and ((.publishConfig // {}) | . == {} or . == {"access":"public"})' \
+            package.json >/dev/null || fail 'Unexpected package name, version, or publish configuration'
+          jq -e --arg version "$VERSION" \
+            '.version == $version and .packages[""].version == $version' package-lock.json >/dev/null ||
+            fail 'Lockfile versions do not match the approved release'
+
+      - name: Publish and verify the approved archive
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          # Do not read project npm config or run lifecycle scripts in the OIDC job.
+          cd "$(mktemp -d "$RUNNER_TEMP/npm-publish.XXXXXX")"
+          pack=$(npm pack "$GITHUB_WORKSPACE" --ignore-scripts --json)
+          jq -e --arg name "$PACKAGE" --arg version "$VERSION" --arg integrity "$APPROVED_INTEGRITY" \
+            'length == 1 and (.[0] | .name == $name and .version == $version and .integrity == $integrity)' \
+            <<<"$pack" >/dev/null || fail 'Packed artifact differs from the inspected archive'
+          tarball="$(jq -er '.[0].filename' <<<"$pack")"
+
+          public_metadata() {
+            # Read the uncached packument; the normal endpoint can be stale after a publish.
+            curl -fsS --max-time 15 -H 'Cache-Control: no-cache' \
+              -H 'Accept: application/vnd.npm.install-v1+json' "$REGISTRY/@usepipa%2fpipa?write=true"
+          }
+          before=$(public_metadata)
+          jq -e --arg version "$VERSION" \
+            '(."dist-tags" | type == "object") and (.versions | type == "object" and (has($version) | not))' \
+            <<<"$before" >/dev/null || fail 'Version already exists or registry metadata is invalid'
+          other=latest
+          if [[ "$NPM_TAG" == latest ]]; then other=beta; fi
+          untouched="$(jq -c --arg tag "$other" '."dist-tags"[$tag]' <<<"$before")"
+          jq -c '."dist-tags"' <<<"$before"
+          printf 'Release commit: `%s`\n\nVersion: `%s` (`%s`)\n\nArchive: `%s`\n' \
+            "$RELEASE_SHA" "$VERSION" "$NPM_TAG" "$APPROVED_INTEGRITY" >>"$GITHUB_STEP_SUMMARY"
+
+          npm publish "./$tarball" --registry "$REGISTRY" --tag "$NPM_TAG" --access public --ignore-scripts --fetch-retries=0 ||
+            echo '::warning::npm publish returned an error; reconciling against the public registry'
+
+          # Registry propagation can lag. Retry reads, not publishes.
+          for attempt in {1..6}; do
+            if after=$(public_metadata) && jq -e --arg version "$VERSION" \
+              --arg tag "$NPM_TAG" --arg other "$other" --argjson untouched "$untouched" \
+              --arg integrity "$APPROVED_INTEGRITY" '
+                .versions[$version].version == $version and .versions[$version].dist.integrity == $integrity
+                and ."dist-tags"[$tag] == $version and ."dist-tags"[$other] == $untouched
+              ' <<<"$after" >/dev/null; then
+              jq -c '."dist-tags"' <<<"$after"
+              echo 'Public npm version, artifact integrity, and both dist-tags verified.' >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [[ "$attempt" != 6 ]]; then sleep 10; fi
+          done
+          fail 'Public verification did not match; reconcile the version and tags before another dispatch'
