@@ -132,5 +132,37 @@ Prepare the release PR with matching versions in `package.json` and
    GitHub release (marked pre-release for `beta`). Installing or restarting a
    running instance is a separate owner-approved operation.
 
+### Optional: publish with GitHub Actions and npm Trusted Publishing
+
+Do not activate this route until `publish.yml` is merged and a separately
+approved release is ready. In GitHub, first configure the `npm-publish`
+environment with **Selected branches and tags**: allow only the branch `main`,
+with no tag rule. The environment policy is the external ref guard: a branch
+that changes the workflow could remove the YAML checks. Confirm the owner
+controls changes to this workflow on `main` before granting npm trust.
+
+The npm package owner then binds [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
+for `@usepipa/pipa` to `lunchpaillola` / `pipa`, workflow **`publish.yml`**,
+environment **`npm-publish`**. Enable **npm publish**, leave standalone
+**npm dist-tag** disabled, and do not add an npm token. A new binding expires
+unless its first publish succeeds within two days. This setup does not approve
+or trigger a release.
+
+For an approved release, keep steps 1 and 2 above: tag the actual merged
+release commit and inspect and retain its archive. Use the same Node/npm
+versions pinned in the workflow and `npm pack --ignore-scripts --json` from
+a clean checkout. In place of step 3, Lola (`lunchpaillola`) manually dispatches
+**Publish to npm** on **`main`** with the full merged SHA, version, channel
+(`beta` for `X.Y.Z-beta.N`, `latest` for `X.Y.Z`), and the pack output's
+`integrity`. The workflow only publishes if its archive matches those inspected
+bytes. Reruns are disabled; if a run is ambiguous, reconcile public registry
+state before deciding whether a fresh approved dispatch is needed.
+
+Use the run summary and public registry receipt before completing step 4.
+For an older release commit, GitHub/npm provenance identifies the workflow's
+`main` dispatch revision; the run summary records the actual source commit
+and inspected archive integrity. The workflow does not tag, create the GitHub
+release, install, or restart.
+
 Historical release procedures are in the [0.6.0 notes](docs/release-0.6.0.md)
 and the [beta.5 notes](docs/beta-release.md).
