@@ -110,3 +110,4 @@ These are npm package downloads for `@usepipa/pipa`, not installs, users, active
 | 2026-12-20 | 6644 | 14 |
 | 2026-12-21 | 6656 | 12 |
 | 2026-12-22 | 6666 | 10 |
+| 2026-12-23 | 6672 | 6 |
